@@ -25,7 +25,9 @@
 - `mkver.conf` — version bump configuration
 - `docs/` — project documentation
   - `docs/manual/` — user-facing manual (installation, usage, options, output formats, troubleshooting)
-  - `docs/design/` — technical design documents for planned features
+  - `docs/design/` — design documents, kept current with how each feature works
+  - `docs/adr/` — architecture decision records: why hard-to-reverse choices were made
+- `CONTEXT.md` — project glossary
 
 ## Agent Instruction Files
 `AGENTS.md` is the single source of truth. `CLAUDE.md`, `GEMINI.md` and
@@ -177,6 +179,8 @@ This repository provides standardized automated workflows for managing issues. A
 
 ## Documentation
 - User-facing documentation lives in `docs/manual/`. Design documents live in `docs/design/`.
+- **Design docs and ADRs have different jobs.** A design doc in `docs/design/` is living: it is written for human contributors, explains how a feature works and why it is shaped that way, and is updated whenever the feature changes. An ADR in `docs/adr/` is a short record, mainly for agents and future maintainers, of why a hard-to-reverse choice was made at the time. Never rewrite an ADR with hindsight; when new information challenges one, add a new ADR with status Proposed and leave the original as the record.
+- **Read `CONTEXT.md` and `docs/adr/` before planning a change.** `CONTEXT.md` is the project glossary: use its words in code, docs and conversation, and update it in the same PR when a term is added, renamed or changes meaning. Add an ADR to `docs/adr/` only for a decision that is hard to reverse, surprising without context, and a real trade-off.
 - **When adding, changing, or removing CLI options, features, or user-visible behaviour, you MUST update the relevant manual pages in `docs/manual/` in the same commit or PR.** This includes `options.md`, `usage.md`, `output-formats.md`, and `troubleshooting.md` as appropriate.
 - **If the project structure or developer workflow changes, you MUST update `CONTRIBUTING.md`.**
 - When adding a new feature design, create a document in `docs/design/` and add it to the table in `docs/design/README.md`.

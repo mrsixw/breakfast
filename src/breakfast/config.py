@@ -26,6 +26,16 @@ __all__ = [
     "update_config",
 ]
 
+#: A TOML table header, such as ``[[columns]]``. Everything after the first
+#: one belongs to a table, so top-level options must be added above it.
+_TABLE_HEADER = re.compile(r"^\s*\[\[?[^\[\],=]+\]\]?\s*(#.*)?$")
+#: A commented-out ``key =`` line; it is an option if the key is a known one.
+_COMMENTED_KEY = re.compile(r"^#\s*([A-Za-z0-9_-]+)\s*=")
+#: A section heading in the template, such as a rule of dashes or equals signs.
+_SECTION_HEADING = re.compile(r"^# [-=]{5}")
+#: The line ``--update-config`` writes above the options it adds.
+_ADDED_SEPARATOR = re.compile(r"^# --- Added by ")
+
 _DEFAULT_CONFIG_CONTENT = """\
 # =============================================================================
 #  breakfast configuration file
@@ -641,17 +651,6 @@ def generate_default_config():
     config_path.write_text(_DEFAULT_CONFIG_CONTENT)
     click.echo(click.style(f"Created default config at {config_path}", fg="green"))
     return True
-
-
-#: A TOML table header, such as ``[[columns]]``. Everything after the first
-#: one belongs to a table, so top-level options must be added above it.
-_TABLE_HEADER = re.compile(r"^\s*\[\[?[^\[\],=]+\]\]?\s*(#.*)?$")
-#: A commented-out ``key =`` line; it is an option if the key is a known one.
-_COMMENTED_KEY = re.compile(r"^#\s*([A-Za-z0-9_-]+)\s*=")
-#: A section heading in the template, such as a rule of dashes or equals signs.
-_SECTION_HEADING = re.compile(r"^# [-=]{5}")
-#: The line ``--update-config`` writes above the options it adds.
-_ADDED_SEPARATOR = re.compile(r"^# --- Added by ")
 
 
 def misplaced_settings(cfg):

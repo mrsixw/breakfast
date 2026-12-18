@@ -1,6 +1,20 @@
-import pytest
+import time
 
-from breakfast import api, cache
+import pytest
+from click.testing import CliRunner
+from freezegun import freeze_time
+
+from breakfast import api, cache, cli
+
+from .fake_github import TOKEN, FakeGitHub
+
+# Where the fake clock starts. Any fixed moment will do; this one, a Tuesday,
+# is outside every dated seasonal palette, so output keeps plain colours.
+FAKE_CLOCK_START = "2026-02-10T09:00:00Z"
+
+# Every progress emoji the harness prints. One fixed item keeps stderr
+# predictable; which breakfast item is drawn is not what any test is about.
+HARNESS_PROGRESS_ITEM = "*"
 
 
 @pytest.fixture(autouse=True)
@@ -41,3 +55,50 @@ def wrap_monkeypatch(monkeypatch):
         return original_setattr(target, name, value, *args, **kwargs)
 
     monkeypatch.setattr = custom_setattr
+
+
+@pytest.fixture
+def fake_github(requests_mock, monkeypatch):
+    """GitHub, faked at the HTTP level, for driving breakfast through its CLI.
+
+    The token is read once at import time and kept in two places: ``api``
+    sends it in the ``Authorization`` header and ``cli`` scopes the cache
+    with it. Both are pinned to the same placeholder, so a test sees exactly
+    what one real token would produce.
+    """
+    monkeypatch.setattr(api, "SECRET_GITHUB_TOKEN", TOKEN)
+    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", TOKEN)
+    monkeypatch.setattr(api, "BREAKFAST_ITEMS", [HARNESS_PROGRESS_ITEM])
+    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", [HARNESS_PROGRESS_ITEM])
+    return FakeGitHub(requests_mock)
+
+
+@pytest.fixture
+def run_breakfast(fake_github):
+    """Run the ``breakfast`` command against :func:`fake_github`.
+
+    Returns a function taking the command-line arguments. It never checks for
+    a new release, so the only requests sent are the ones under test.
+    Click's runner keeps stdout and stderr apart, so a test can assert on
+    each.
+    """
+
+    def run(*args, env=None):
+        return CliRunner().invoke(cli.breakfast, ["--no-update-check", *args], env=env)
+
+    return run
+
+
+@pytest.fixture
+def fake_clock(monkeypatch):
+    """Freeze the clock, and make ``time.sleep`` move it instead of waiting.
+
+    breakfast waits out retries and GitHub's secondary rate limits with
+    ``time.sleep``. Here each sleep advances the frozen clock by exactly what
+    was asked, so a test sees the wait happen without spending it. Call
+    ``fake_clock.tick(seconds)`` to let time pass between two runs, e.g. to
+    age the cache.
+    """
+    with freeze_time(FAKE_CLOCK_START) as frozen:
+        monkeypatch.setattr(time, "sleep", frozen.tick)
+        yield frozen

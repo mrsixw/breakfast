@@ -15,9 +15,18 @@ from freezegun import freeze_time
 
 from breakfast import api, cache, cli, config, renderers, ui
 
+from .fake_github import FAIL_SECONDARY_RATE_LIMIT
+
+# breakfast exits with 1 on every error; src names no constant for it.
+EXIT_FAILURE = 1
+
 
 @pytest.fixture(autouse=True)
-def stub_review_decision(monkeypatch):
+def stub_review_decision(request, monkeypatch):
+    # A test on the fake_github harness gets its reviews from the fake, as
+    # breakfast would from GitHub. This stub goes once no test needs it (#551).
+    if "fake_github" in request.fixturenames:
+        return
     real_graphql_request = api.make_github_graphql_request
 
     def graphql_request(query, variables=None):
@@ -2596,26 +2605,18 @@ def _graphql_pr_urls_response(*urls):
     }
 
 
-def test_cache_hit_skips_get_github_prs(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
+def test_a_repeat_cache_run_asks_github_nothing(fake_github, run_breakfast):
+    """A repeat --cache run is answered from disk, without asking GitHub."""
+    fake_github.add_pr(1)
+    first = run_breakfast("-o", "org", "-r", "repo", "--cache")
+    requests_before = fake_github.request_count
 
-    # Pre-populate cache
-    cache.write_pr_cache("org", "repo", [_make_pr_detail(1)], token="token-123")
+    result = run_breakfast("-o", "org", "-r", "repo", "--cache")
 
-    api_called = []
-    monkeypatch.setattr(cli, "get_github_prs", lambda *a: api_called.append(1) or [])
-
-    runner = CliRunner()
-    result = runner.invoke(cli.breakfast, ["-o", "org", "-r", "repo", "--cache"])
-
-    assert result.exit_code == 0
-    assert len(api_called) == 0, "get_github_prs should not be called on a cache hit"
+    assert first.exit_code == 0, first.output
+    assert result.exit_code == 0, result.output
     assert "PR number 1" in result.stdout
+    assert fake_github.request_count == requests_before, "a cache hit asks nothing"
 
 
 def _alice_and_bob_cached(*, age=None):
@@ -7011,24 +7012,30 @@ def _record_include_archived(monkeypatch):
     return seen
 
 
-def test_archived_repos_are_skipped_by_default(monkeypatch):
-    seen = _record_include_archived(monkeypatch)
+def test_archived_repos_are_skipped_by_default(fake_github, run_breakfast):
+    fake_github.add_pr(1, repo="live")
+    fake_github.add_pr(2, repo="attic")
+    fake_github.archive("attic")
 
-    result = CliRunner().invoke(cli.breakfast, ["-o", "org", "-r", "repo"])
+    result = run_breakfast("-o", "org")
 
-    assert result.exit_code == 0
-    assert seen == [False]
+    assert result.exit_code == 0, result.output
+    assert "PR number 1" in result.stdout
+    assert "PR number 2" not in result.stdout
+    assert "archived:false" in fake_github.searches[-1].split()
 
 
-def test_include_archived_flag_reaches_discovery(monkeypatch):
-    seen = _record_include_archived(monkeypatch)
+def test_include_archived_flag_reaches_discovery(fake_github, run_breakfast):
+    fake_github.add_pr(1, repo="live")
+    fake_github.add_pr(2, repo="attic")
+    fake_github.archive("attic")
 
-    result = CliRunner().invoke(
-        cli.breakfast, ["-o", "org", "-r", "repo", "--include-archived"]
-    )
+    result = run_breakfast("-o", "org", "--include-archived")
 
-    assert result.exit_code == 0
-    assert seen == [True]
+    assert result.exit_code == 0, result.output
+    assert "PR number 1" in result.stdout
+    assert "PR number 2" in result.stdout
+    assert "archived:false" not in fake_github.searches[-1].split()
 
 
 def test_include_archived_config_key_reaches_discovery(monkeypatch, tmp_path):
@@ -7108,6 +7115,33 @@ def test_discovery_http_errors_exit_cleanly(monkeypatch, error, expected):
     assert expected in result.stderr
     assert "Traceback" not in result.stderr
     assert result.stdout == ""
+
+
+def test_a_secondary_rate_limit_during_discovery_exits_cleanly(
+    fake_github, run_breakfast, fake_clock
+):
+    """breakfast waits as GitHub asks, retries, then stops with a clear message."""
+    fake_github.add_pr(1)
+    fake_github.fail(FAIL_SECONDARY_RATE_LIMIT)
+
+    result = run_breakfast("-o", "org", "--no-cache")
+
+    assert result.exit_code == EXIT_FAILURE
+    assert result.stdout == ""
+    assert "slow down" in result.stderr
+    assert "secondary rate limit" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert fake_github.request_count == api.MAX_RETRIES + 1, "one try, then retries"
+
+
+def test_an_owner_github_does_not_know_exits_cleanly(fake_github, run_breakfast):
+    fake_github.add_pr(1, owner="org")
+
+    result = run_breakfast("-o", "no-such-org", "--no-cache")
+
+    assert result.exit_code == EXIT_FAILURE
+    assert result.stdout == ""
+    assert "Owner not found: 'no-such-org'" in result.stderr
 
 
 # ---------------------------------------------------------------------------

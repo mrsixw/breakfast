@@ -23,6 +23,60 @@ the network, the clock, the process boundary.
 The distinction was lost once already, which is why it is written down rather
 than assumed. See [#99](https://github.com/mrsixw/breakfast/issues/99).
 
+### Inside the unit layer: fake what lies beyond breakfast, nothing in it
+
+Unit and CLI tests still mimic real life as closely as an offline test can.
+Drive breakfast through its boundary — `CliRunner` for the command, or a
+module's public functions — and fake only what lies beyond it:
+
+| Beyond breakfast | Faked with |
+| --- | --- |
+| GitHub's REST and GraphQL APIs | `requests-mock`, through the `fake_github` fixture |
+| The clock | `freezegun` |
+| The disk | the per-test cache directory `tests/conftest.py` already sets up, or `tmp_path` |
+
+Never stub breakfast's own functions (`cli.get_github_prs`,
+`api.make_github_api_request`, the cache's read and write helpers) to fake
+GitHub or the cache, and never write a cache file with a hand-built key to put
+the cache into a state. Run the command instead: a `--cache` run fills the
+cache exactly as a user's would, `freezegun` ages it, and
+`fake_github.fail(...)` makes the next run hit a rate limit or a lost
+connection. Assert on stdout, stderr, the exit code and what GitHub received
+(`fake_github.searches`, `fake_github.rest_paths`).
+
+A test built that way fails only when something a user could see changes. A
+test that stubs breakfast's own code fails whenever its internals move, and
+passes when the wiring between modules is broken — the wiring is what it
+replaced. Changing the cache key for
+[#382](https://github.com/mrsixw/breakfast/issues/382) failed 30 such tests
+while nothing visible had changed; that is why this is written down
+([#547](https://github.com/mrsixw/breakfast/issues/547)).
+
+The harness, in `tests/conftest.py` and `tests/fake_github.py`:
+
+- **`fake_github`** — a small model of GitHub: `add_repo(...)`, `add_pr(...)`
+  and `archive(...)` describe what exists, and every endpoint breakfast calls
+  is answered from that model, as GitHub would answer it. The search honours
+  the state, scope and `archived:false` qualifiers it is sent, and an owner
+  with no repositories does not exist. A request without the harness token
+  gets a 401, as GitHub would give it. `fail(...)` makes GitHub fail from then
+  on — a spent rate limit, a secondary rate limit, a lost connection or a 502
+  — for every request or one REST path.
+- **`run_breakfast(*args)`** — runs the command against `fake_github`, with
+  the update check off so the only requests are the ones under test.
+- **`fake_clock`** — freezes the clock and makes `time.sleep` move it, so a
+  retry or a secondary-limit pause happens without being waited out.
+  `fake_clock.tick(seconds)` lets time pass between runs, e.g. to age the
+  cache.
+
+Two exceptions, both because the test layer may not change `src/`:
+
+- values read once at import time — the token and the progress emoji — are
+  pinned by the harness, not by each test;
+- `tests/test_cache.py` writes cache files directly: the cache module's
+  functions are its own public boundary. Elsewhere, write one only to
+  simulate files an older build left on disk.
+
 ### What end-to-end buys that the other layers cannot
 
 - Real process exit codes, not `Result.exit_code`.

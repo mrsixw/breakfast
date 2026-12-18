@@ -63,6 +63,7 @@ path unless `core.symlinks=true` and Developer Mode are both enabled.
   - Unit and CLI tests (`tests/*.py`) use `pytest` with `monkeypatch`, `requests-mock`, `freezegun` and `click.testing.CliRunner`. Offline and fast. `make test`.
   - Shell tests (`tests/bats/`) drive each shell script as a subprocess with `gh`, `git` and `curl` stubbed and `HOME` redirected. Offline and fast. `make bats`.
   - End-to-end tests (`tests/e2e/`) are pytest-bdd `.feature` files that drive the **built `./breakfast` zipapp as a subprocess** against real GitHub. `make e2e`. **Never mocked.**
+  - **Unit and CLI tests fake only what lies beyond breakfast:** GitHub through the `fake_github` fixture (`requests-mock`), the clock with `freezegun`, the disk with the per-test cache directory. Never stub breakfast's own functions, and never write a cache file with a hand-built key — put the cache into a state with a real `--cache` run through `run_breakfast`. See "Inside the unit layer" in [docs/design/testing.md](docs/design/testing.md).
   - **If it fakes any part of the system under test, it is a unit test** — `monkeypatch`, `requests-mock`, `freezegun` and `CliRunner` all replace something the end-to-end layer exists to exercise for real. It belongs in `tests/`, not `tests/e2e/`.
 - The fixture repo `mrsixw/breakfast-fixtures` is frozen and archived. Its PRs are asserted by exact count. **Never modify it.**
 - Run `make test` before committing. Run `make bats` when changing a shell script, and `make e2e` when changing CLI behaviour, packaging, or the cache.

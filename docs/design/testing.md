@@ -59,15 +59,26 @@ The harness, in `tests/conftest.py` and `tests/fake_github.py`:
   is answered from that model, as GitHub would answer it. The search honours
   the state, scope and `archived:false` qualifiers it is sent, and an owner
   with no repositories does not exist. A request without the harness token
-  gets a 401, as GitHub would give it. `fail(...)` makes GitHub fail from then
-  on — a spent rate limit, a secondary rate limit, a lost connection or a 502
-  — for every request or one REST path.
+  gets a 401, as GitHub would give it. `add_account(token, login)` and
+  `sign_in(token)` switch the account a run authenticates as; `/user` answers
+  with that token's login. `fail(...)` makes GitHub fail from then on — a
+  spent rate limit, a secondary rate limit, GraphQL's resource limit, a lost
+  connection or a 502 — for every request, one REST path, GraphQL only, or
+  one owner's searches. A PR returned by `add_pr` can be changed between
+  runs (`pr.state`, `pr.title`), as it would change on GitHub.
 - **`run_breakfast(*args)`** — runs the command against `fake_github`, with
   the update check off so the only requests are the ones under test.
 - **`fake_clock`** — freezes the clock and makes `time.sleep` move it, so a
   retry or a secondary-limit pause happens without being waited out.
   `fake_clock.tick(seconds)` lets time pass between runs, e.g. to age the
   cache.
+- **`cache_dir`** — the per-test cache folder, for tests about the files
+  themselves: one damaged on disk, one an older build left behind, or
+  checking that nothing was written.
+
+The cache tests in `tests/test_cli.py` show the pattern: one run fills the
+cache, then GitHub changes, the clock moves or GitHub starts failing, and the
+run under test shows whether breakfast answered from the cache.
 
 Two exceptions, both because the test layer may not change `src/`:
 

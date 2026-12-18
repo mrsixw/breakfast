@@ -9,6 +9,7 @@ __all__ = [
     "CAKE_RECIPES",
     "COLUMN_DISPLAY_NAMES",
     "DEFAULT_CACHE_TTL",
+    "DEFAULT_FETCH_STATE",
     "DIWALI",
     "DROPPABLE_COLUMNS",
     "EID_AL_ADHA",
@@ -61,6 +62,9 @@ __all__ = [
 # ``"user": null`` once the account is gone; the web UI calls it "ghost", and
 # https://github.com/ghost is a real page explaining why.
 GHOST_AUTHOR = {"login": "ghost", "html_url": "https://github.com/ghost"}
+
+# The --fetch-state used when neither the flag nor the config key sets one.
+DEFAULT_FETCH_STATE = "open"
 
 GITHUB_API_URL = "https://api.github.com"
 GITHUB_GRAPHQL_URL = "https://api.github.com/graphql"

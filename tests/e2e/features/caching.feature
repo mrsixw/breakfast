@@ -19,3 +19,12 @@ Feature: Caching across separate processes
     Then the exit code is 0
     And stderr contains "Debug summary"
     And stderr reports at least 6 processed pull requests
+
+  Scenario: A cached run of one PR state does not answer another
+    Given the cache directory is empty
+    And I have run `breakfast -o mrsixw:breakfast-fixtures --include-archived --cache --format json --no-colour`
+    When I run `breakfast -o mrsixw:breakfast-fixtures --include-archived --cache --fetch-state closed --format json --no-colour`
+    Then the exit code is 0
+    And stdout is valid JSON
+    And the JSON payload has 1 entries
+    And stdout contains "Closed without merging"

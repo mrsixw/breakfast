@@ -17,6 +17,22 @@ Feature: Listing pull requests from live GitHub
     And stdout is valid JSON
     And the JSON payload has 6 entries
 
+  # Each state finds its own fixture PRs: six open, one closed without being
+  # merged, one merged, and all eight together.
+  Scenario Outline: Each fetch state lists its own pull requests
+    When I run `breakfast -o mrsixw:breakfast-fixtures --include-archived --fetch-state <state> --format json --no-colour`
+    Then the exit code is 0
+    And stdout is valid JSON
+    And the JSON payload has <count> entries
+    And stdout contains "<shows>"
+
+    Examples:
+      | state  | count | shows                  |
+      | open   | 6     | Open PR with no labels |
+      | closed | 1     | Closed without merging |
+      | merged | 1     | Merged fixture PR      |
+      | all    | 8     | Merged fixture PR      |
+
   Scenario: The table renders the open pull requests
     When I run `breakfast -o mrsixw:breakfast-fixtures --include-archived --no-colour`
     Then the exit code is 0

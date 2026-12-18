@@ -23,7 +23,9 @@ from breakfast import api
 __all__ = [
     "FAIL_CONNECTION",
     "FAIL_RATE_LIMIT",
+    "FAIL_RESOURCE_LIMITS",
     "FAIL_SECONDARY_RATE_LIMIT",
+    "GRAPHQL",
     "FAIL_SERVER_ERROR",
     "STATE_CLOSED",
     "STATE_MERGED",
@@ -62,6 +64,17 @@ FAIL_RATE_LIMIT = "rate-limit"  # the primary budget is spent
 FAIL_SECONDARY_RATE_LIMIT = "secondary-rate-limit"  # GitHub asks for a pause
 FAIL_CONNECTION = "connection"  # the host cannot be reached
 FAIL_SERVER_ERROR = "server-error"  # a 502
+FAIL_RESOURCE_LIMITS = "resource-limits"  # GraphQL's RESOURCE_LIMITS_EXCEEDED
+_FAILURE_KINDS = (
+    FAIL_RATE_LIMIT,
+    FAIL_SECONDARY_RATE_LIMIT,
+    FAIL_CONNECTION,
+    FAIL_SERVER_ERROR,
+    FAIL_RESOURCE_LIMITS,
+)
+
+# Pass as FakeGitHub.fail's path to fail GraphQL requests only.
+GRAPHQL = "graphql"
 
 STATE_OPEN = "open"
 STATE_CLOSED = "closed"
@@ -151,16 +164,24 @@ class FakeGitHub:
     """GitHub's REST and GraphQL APIs, answered from an in-memory model.
 
     Attributes:
-        login: What ``GET /user`` answers.
         searches: Every search string GitHub received, in order.
         rest_paths: Every REST path GitHub received, in order.
+        review_batches: How many batched review queries GitHub received.
     """
 
-    def __init__(self, requests_mock):
+    def __init__(self, requests_mock, use_token):
+        """
+        Args:
+            requests_mock: The ``requests_mock`` fixture to answer through.
+            use_token: Called with a token to make breakfast send it, the way
+                setting ``GITHUB_TOKEN`` before a run would.
+        """
         self._mock = requests_mock
-        self.login = DEFAULT_LOGIN
+        self._use_token = use_token
+        self._logins = {TOKEN: DEFAULT_LOGIN}
         self.searches = []
         self.rest_paths = []
+        self.review_batches = 0
         self._prs = []
         self._repos = {}  # (owner, name) -> archived
         self._failures = []
@@ -188,25 +209,36 @@ class FakeGitHub:
         """Mark a repository archived, so ``archived:false`` hides its PRs."""
         self.add_repo(repo, owner=owner, archived=True)
 
+    # -- accounts ----------------------------------------------------------
+
+    def add_account(self, token, login):
+        """Let *token* authenticate, as the GitHub user *login*."""
+        self._logins[token] = login
+
+    def sign_in(self, token):
+        """Make breakfast's next run authenticate with *token*."""
+        if token not in self._logins:
+            raise ValueError(f"add_account({token!r}, ...) first")
+        self._use_token(token)
+
     # -- failures ----------------------------------------------------------
 
-    def fail(self, kind, *, path=None):
-        """Make GitHub fail from now on, for every request or one REST path.
+    def fail(self, kind, *, path=None, owner=None):
+        """Make GitHub fail from now on: every request, or only some.
 
         Args:
             kind: :data:`FAIL_RATE_LIMIT`, :data:`FAIL_SECONDARY_RATE_LIMIT`,
                 :data:`FAIL_CONNECTION` or :data:`FAIL_SERVER_ERROR`.
-            path: A REST path such as ``"/user"``; ``None`` fails everything,
-                GraphQL included.
+                :data:`FAIL_RESOURCE_LIMITS` (GraphQL only).
+            path: A REST path such as ``"/user"``, or :data:`GRAPHQL` for
+                GraphQL requests only; ``None`` fails both.
+            owner: Fail only GraphQL requests about this owner.
         """
-        if kind not in (
-            FAIL_RATE_LIMIT,
-            FAIL_SECONDARY_RATE_LIMIT,
-            FAIL_CONNECTION,
-            FAIL_SERVER_ERROR,
-        ):
+        if kind not in _FAILURE_KINDS:
             raise ValueError(f"unknown failure {kind!r}")
-        self._failures.append((kind, path))
+        if owner is not None:
+            path = GRAPHQL
+        self._failures.append((kind, path, owner))
 
     def recover(self):
         """Clear every failure set with :meth:`fail`."""
@@ -222,21 +254,31 @@ class FakeGitHub:
         """The ``Authorization`` header of every request, in order."""
         return [r.headers.get("Authorization") for r in self._mock.request_history]
 
+    def requests_since(self, count):
+        """How many requests GitHub received after it had received *count*."""
+        return self.request_count - count
+
     # -- dispatch ----------------------------------------------------------
 
     @staticmethod
-    def _refuse_wrong_token(request, context):
-        """Answer 401 as GitHub does when the token is not the harness's."""
+    def _token_of(request):
         scheme_and_token = request.headers.get("Authorization", "").split()
-        if scheme_and_token[-1:] == [TOKEN]:
+        return scheme_and_token[-1] if scheme_and_token else None
+
+    def _refuse_unknown_token(self, request, context):
+        """Answer 401 as GitHub does for a token it does not know."""
+        if self._token_of(request) in self._logins:
             return None
         context.status_code = HTTPStatus.UNAUTHORIZED
         return {"message": "Bad credentials"}
 
-    def _failure_for(self, path):
-        for kind, failing_path in self._failures:
-            if failing_path is None or failing_path == path:
-                return kind
+    def _failure_for(self, path, owner=None):
+        for kind, failing_path, failing_owner in self._failures:
+            if failing_path not in (None, path):
+                continue
+            if failing_owner not in (None, owner):
+                continue
+            return kind
         return None
 
     def _apply_failure(self, kind, context, *, graphql):
@@ -245,6 +287,16 @@ class FakeGitHub:
         if kind == FAIL_SERVER_ERROR:
             context.status_code = HTTPStatus.BAD_GATEWAY
             return {"message": "Server Error"}
+        if kind == FAIL_RESOURCE_LIMITS:
+            return {
+                "data": None,
+                "errors": [
+                    {
+                        "type": "RESOURCE_LIMITS_EXCEEDED",
+                        "message": "Resource limits for this query exceeded.",
+                    }
+                ],
+            }
         if kind == FAIL_SECONDARY_RATE_LIMIT:
             context.status_code = HTTPStatus.FORBIDDEN
             context.headers["X-RateLimit-Remaining"] = SECONDARY_LIMIT_BUDGET_LEFT
@@ -261,13 +313,13 @@ class FakeGitHub:
         return {"message": "API rate limit exceeded"}
 
     def _graphql(self, request, context):
-        if (refusal := self._refuse_wrong_token(request, context)) is not None:
+        if (refusal := self._refuse_unknown_token(request, context)) is not None:
             return refusal
-        failure = self._failure_for(None)
-        if failure:
-            return self._apply_failure(failure, context, graphql=True)
         body = request.json()
         query, variables = body["query"], body.get("variables") or {}
+        failure = self._failure_for(GRAPHQL, variables.get("owner"))
+        if failure:
+            return self._apply_failure(failure, context, graphql=True)
         if _SEARCH_FIELD.search(query):
             return self._answer_search(variables)
         if _REPOSITORY_NAMES_FIELD.search(query):
@@ -281,13 +333,13 @@ class FakeGitHub:
     def _rest(self, request, context):
         path = urlparse(request.url).path
         self.rest_paths.append(path)
-        if (refusal := self._refuse_wrong_token(request, context)) is not None:
+        if (refusal := self._refuse_unknown_token(request, context)) is not None:
             return refusal
         failure = self._failure_for(path)
         if failure:
             return self._apply_failure(failure, context, graphql=False)
         if path == "/user":
-            return {"login": self.login}
+            return {"login": self._logins[self._token_of(request)]}
         if match := _PULL_PATH.match(path):
             return self._pr_or_404(match, context, FakePullRequest.rest_detail)
         if match := _REVIEWS_PATH.match(path):
@@ -391,6 +443,7 @@ class FakeGitHub:
         }
 
     def _answer_review_batch(self, query, variables):
+        self.review_batches += 1
         data = {}
         for alias in _REVIEW_BATCH_ALIAS.findall(query):
             i = alias[len("pr") :]

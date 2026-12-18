@@ -4,8 +4,7 @@ import json
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
-from http import HTTPStatus
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 import pytest
@@ -15,10 +14,34 @@ from freezegun import freeze_time
 
 from breakfast import api, cache, cli, config, renderers, ui
 
-from .fake_github import FAIL_SECONDARY_RATE_LIMIT
+from .fake_github import (
+    FAIL_CONNECTION,
+    FAIL_RATE_LIMIT,
+    FAIL_RESOURCE_LIMITS,
+    FAIL_SECONDARY_RATE_LIMIT,
+    GRAPHQL,
+    STATE_CLOSED,
+    TOKEN,
+)
 
 # breakfast exits with 1 on every error; src names no constant for it.
 EXIT_FAILURE = 1
+
+# The scope most cache tests run against.
+_ORG_REPO = ("-o", "org", "-r", "repo")
+
+# A second account, for tests about which token's data a run may use.
+BOB_TOKEN = "fake-bob-token"
+WORK_TOKEN = "fake-work-token"
+
+# A resource-limit error is summarised, not dumped: its message stays short.
+MAX_RESOURCE_LIMIT_MESSAGE_LENGTH = 300
+
+# Time passing between runs, in seconds.
+SEVEN_MINUTES = 7 * 60
+TEN_MINUTES = 10 * 60
+TWO_HOURS = 2 * 60 * 60
+THREE_HOURS = 3 * 60 * 60
 
 
 @pytest.fixture(autouse=True)
@@ -2619,116 +2642,76 @@ def test_a_repeat_cache_run_asks_github_nothing(fake_github, run_breakfast):
     assert fake_github.request_count == requests_before, "a cache hit asks nothing"
 
 
-def _alice_and_bob_cached(*, age=None):
-    """Cache one PR by alice and one by bob, optionally aged by *age*."""
-    alice_pr = _make_pr_detail(1)
-    bob_pr = _make_pr_detail(2)
-    bob_pr["user"]["login"] = "bob"
-    bob_pr["title"] = "Bob PR"
-    cache.write_pr_cache(
-        "org", "repo", [alice_pr, bob_pr], token=cli.SECRET_GITHUB_TOKEN
-    )
-    if age is not None:
-        path = cache.cache_path("org", "repo", token=cli.SECRET_GITHUB_TOKEN)
-        payload = json.loads(path.read_text())
-        payload["fetched_at"] = (datetime.now(timezone.utc) - age).isoformat()
-        path.write_text(json.dumps(payload))
+def _alice_and_bob(fake_github):
+    """Put one PR by alice (the harness's own login) and one by bob on GitHub."""
+    fake_github.add_pr(1)
+    fake_github.add_pr(2, author="bob", title="Bob PR")
 
 
-def test_live_mine_only_asks_github_not_the_cached_login(
-    monkeypatch, tmp_path, requests_mock
-):
+def test_live_mine_only_asks_github_not_the_cached_login(fake_github, run_breakfast):
     """A live run filters by the token's own login, never a cached one.
 
     Live runs always ask /user; only offline and rate-limited runs fall back
     to the cached login, and then only to the current token's entry.
     """
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "alice-token")
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    _alice_and_bob_cached()
-    cache.write_cached_user_login("bob-token", "bob")
-    requests_mock.get(f"{api.GITHUB_API_URL}/user", json={"login": "alice"})
+    _alice_and_bob(fake_github)
+    fake_github.add_account(BOB_TOKEN, "bob")
+    fake_github.sign_in(BOB_TOKEN)
+    assert "Bob PR" in run_breakfast(*_ORG_REPO, "--cache", "--mine-only").stdout
+    fake_github.sign_in(TOKEN)
+    paths_before = len(fake_github.rest_paths)
 
-    result = CliRunner().invoke(
-        cli.breakfast, ["-o", "org", "-r", "repo", "--cache", "--mine-only"]
-    )
+    result = run_breakfast(*_ORG_REPO, "--cache", "--mine-only")
 
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert "PR number 1" in result.stdout
     assert "Bob PR" not in result.stdout
-    assert requests_mock.call_count == 1
-    assert cache.read_cached_user_login("alice-token") == "alice"
-    assert cache.read_cached_user_login("bob-token") == "bob"
+    assert "/user" in fake_github.rest_paths[paths_before:], "a live run asks"
+    # Each token's login was kept for it: offline, each still filters as itself.
+    alice_offline = run_breakfast(*_ORG_REPO, "--offline", "--mine-only")
+    fake_github.sign_in(BOB_TOKEN)
+    bob_offline = run_breakfast(*_ORG_REPO, "--offline", "--mine-only")
+    assert "PR number 1" in alice_offline.stdout
+    assert "Bob PR" not in alice_offline.stdout
+    assert "Bob PR" in bob_offline.stdout
+    assert "PR number 1" not in bob_offline.stdout
 
 
 def test_mine_only_rate_limit_uses_the_cached_login(
-    monkeypatch, tmp_path, requests_mock
+    fake_github, run_breakfast, fake_clock
 ):
     """A rate-limited /user falls back to the cache and still applies --mine-only."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "alice-token")
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    _alice_and_bob_cached(age=timedelta(hours=2))
-    cache.write_cached_user_login("alice-token", "alice")
-    requests_mock.get(
-        f"{api.GITHUB_API_URL}/user",
-        status_code=HTTPStatus.FORBIDDEN,
-        headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1783941577"},
-        json={"message": "API rate limit exceeded"},
-    )
+    _alice_and_bob(fake_github)
+    run_breakfast(*_ORG_REPO, "--cache", "--mine-only")
+    fake_clock.tick(TWO_HOURS)
+    fake_github.fail(FAIL_RATE_LIMIT, path="/user")
+    before = fake_github.request_count
 
-    result = CliRunner().invoke(
-        cli.breakfast, ["-o", "org", "-r", "repo", "--cache", "--mine-only"]
-    )
+    result = run_breakfast(*_ORG_REPO, "--cache", "--mine-only")
 
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert "PR number 1" in result.stdout
     assert "Bob PR" not in result.stdout
     assert "displaying local cached data from 2 hours ago" in result.stderr
     assert "could not be applied" not in result.stderr
-    assert requests_mock.call_count == 1
+    assert fake_github.requests_since(before) == 1
 
 
 def test_mine_only_rate_limit_falls_back_to_expired_cache(
-    monkeypatch, tmp_path, requests_mock
+    fake_github, run_breakfast, fake_clock
 ):
     """Rate limiting during identity lookup serves the latest full cache."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    cache.write_pr_cache("org", "repo", [_make_pr_detail(1)], token="token-123")
-    path = cache.cache_path("org", "repo", token="token-123")
-    payload = json.loads(path.read_text())
-    payload["fetched_at"] = (
-        datetime.now(timezone.utc) - timedelta(hours=2)
-    ).isoformat()
-    path.write_text(json.dumps(payload))
-    requests_mock.get(
-        f"{api.GITHUB_API_URL}/user",
-        status_code=403,
-        headers={
-            "X-RateLimit-Remaining": "0",
-            "X-RateLimit-Reset": "1783941577",
-        },
-        json={"message": "API rate limit exceeded"},
+    fake_github.add_pr(1)
+    run_breakfast(*_ORG_REPO, "--cache")
+    fake_clock.tick(TWO_HOURS)
+    fake_github.fail(FAIL_RATE_LIMIT, path="/user")
+    before = fake_github.request_count
+
+    result = run_breakfast(
+        *_ORG_REPO, "--cache", "--mine-only", "--json", "--api-stats"
     )
 
-    result = CliRunner().invoke(
-        cli.breakfast,
-        [
-            "-o",
-            "org",
-            "-r",
-            "repo",
-            "--cache",
-            "--mine-only",
-            "--json",
-            "--api-stats",
-        ],
-    )
-
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)[0]["pr_number"] == 1
     assert "GitHub REST API rate limit exceeded" in result.stderr
     assert "displaying local cached data from 2 hours ago" in result.stderr
@@ -2737,257 +2720,146 @@ def test_mine_only_rate_limit_falls_back_to_expired_cache(
     assert "REST rate limit:   exhausted (0 requests remaining)" in result.stderr
     assert "REST rate resets:  11:19:37 UTC" in result.stderr
     assert "Data source:      local cache (2 hours ago)" in result.stderr
-    assert requests_mock.call_count == 1
+    assert fake_github.requests_since(before) == 1
 
 
-def test_mine_only_rate_limit_without_cache_exits_cleanly(
-    monkeypatch, tmp_path, requests_mock
-):
+def test_mine_only_rate_limit_without_cache_exits_cleanly(fake_github, run_breakfast):
     """Rate limiting with no full cache leaves stdout empty and exits non-zero."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    requests_mock.get(
-        f"{api.GITHUB_API_URL}/user",
-        status_code=403,
-        headers={
-            "X-RateLimit-Remaining": "0",
-            "X-RateLimit-Reset": "1783941577",
-        },
-        json={"message": "API rate limit exceeded"},
-    )
+    fake_github.add_pr(1)
+    fake_github.fail(FAIL_RATE_LIMIT, path="/user")
 
-    result = CliRunner().invoke(
-        cli.breakfast,
-        ["-o", "org", "-r", "repo", "--cache", "--mine-only", "--json"],
-    )
+    result = run_breakfast(*_ORG_REPO, "--cache", "--mine-only", "--json")
 
-    assert result.exit_code == 1
+    assert result.exit_code == EXIT_FAILURE
     assert result.stdout == ""
     assert "no local cached data is available" in result.stderr
     assert "2026-07-13 11:19:37 UTC" in result.stderr
 
 
-def test_no_cache_override_does_not_use_existing_cache(
-    monkeypatch, tmp_path, requests_mock
-):
+def test_no_cache_override_does_not_use_existing_cache(fake_github, run_breakfast):
     """Explicit --no-cache keeps rate-limit failure from reading stale data."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    cache.write_pr_cache("org", "repo", [_make_pr_detail(1)], token="token-123")
-    cache.write_cached_user_login("token-123", "alice")
-    requests_mock.get(
-        f"{api.GITHUB_API_URL}/user",
-        status_code=403,
-        headers={
-            "X-RateLimit-Remaining": "0",
-            "X-RateLimit-Reset": "1783941577",
-        },
-        json={"message": "API rate limit exceeded"},
-    )
+    fake_github.add_pr(1)
+    run_breakfast(*_ORG_REPO, "--cache", "--mine-only")
+    fake_github.fail(FAIL_RATE_LIMIT, path="/user")
+    before = fake_github.request_count
 
-    result = CliRunner().invoke(
-        cli.breakfast,
-        ["-o", "org", "-r", "repo", "--no-cache", "--mine-only", "--json"],
-    )
+    result = run_breakfast(*_ORG_REPO, "--no-cache", "--mine-only", "--json")
 
-    assert result.exit_code == 1
+    assert result.exit_code == EXIT_FAILURE
     assert result.stdout == ""
     assert "no local cached data is available" in result.stderr
-    assert requests_mock.call_count == 1
+    assert fake_github.requests_since(before) == 1
 
 
-@pytest.mark.parametrize("refresh_flag", ["--refresh", "--refresh-prs"])
+@pytest.mark.parametrize(
+    "refresh_flag, first_request, limit_hit, budget_line",
+    [
+        # --refresh searches first, so GraphQL is what runs out.
+        (
+            "--refresh",
+            GRAPHQL,
+            "GitHub GraphQL API rate limit exceeded",
+            "GQL rate limit:   exhausted (0 points remaining)",
+        ),
+        # --refresh-prs reuses the URL list and goes straight to REST details.
+        (
+            "--refresh-prs",
+            None,
+            "GitHub REST API rate limit exceeded",
+            "REST rate limit:   exhausted (0 requests remaining)",
+        ),
+    ],
+)
 def test_rate_limit_refresh_falls_back_with_distinct_banner(
-    monkeypatch, tmp_path, requests_mock, refresh_flag
+    fake_github, run_breakfast, refresh_flag, first_request, limit_hit, budget_line
 ):
     """Refresh flags degrade to expired cache while clearly reporting failure."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    cache.write_pr_cache("org", "repo", [_make_pr_detail(1)], token="token-123")
-    requests_mock.post(
-        api.GITHUB_GRAPHQL_URL,
-        status_code=200,
-        headers={
-            "X-RateLimit-Remaining": "0",
-            "X-RateLimit-Reset": "1783941577",
-        },
-        json={
-            "data": None,
-            "errors": [{"type": "RATE_LIMITED", "message": "rate limit"}],
-        },
-    )
+    fake_github.add_pr(1)
+    run_breakfast(*_ORG_REPO, "--cache")
+    fake_github.fail(FAIL_RATE_LIMIT, path=first_request)
+    before = fake_github.request_count
 
-    result = CliRunner().invoke(
-        cli.breakfast,
-        ["-o", "org", "-r", "repo", "--cache", refresh_flag, "--api-stats"],
-    )
+    result = run_breakfast(*_ORG_REPO, "--cache", refresh_flag, "--api-stats")
 
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert "PR number 1" in result.stdout
-    assert "GitHub GraphQL API rate limit exceeded" in result.stderr
+    assert limit_hit in result.stderr
     assert "Refresh could not be completed" in result.stderr
     assert "Cache refreshed" not in result.stderr
-    assert "GQL rate limit:   exhausted (0 points remaining)" in result.stderr
-    assert requests_mock.call_count == 1
+    assert budget_line in result.stderr
+    assert fake_github.requests_since(before) == 1
 
 
 def test_rate_limit_does_not_overwrite_cache_with_partial_results(
-    monkeypatch, tmp_path, requests_mock
+    fake_github, run_breakfast
 ):
     """A worker rate limit discards live partial results and preserves the snapshot."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    cache.write_pr_cache("org", "repo", [_make_pr_detail(1)], token="token-123")
-    original_payload = cache.cache_path("org", "repo", token="token-123").read_text()
-    requests_mock.post(
-        api.GITHUB_GRAPHQL_URL,
-        json=_graphql_pr_urls_response(
-            "https://github.com/org/repo/pull/10",
-            "https://github.com/org/repo/pull/11",
-        ),
-    )
-    requests_mock.get(
-        f"{api.GITHUB_API_URL}/repos/org/repo/pulls/10",
-        json=_make_pr_detail(10),
-    )
-    requests_mock.get(
-        f"{api.GITHUB_API_URL}/repos/org/repo/pulls/11",
-        status_code=403,
-        headers={
-            "X-RateLimit-Remaining": "0",
-            "X-RateLimit-Reset": "1783941577",
-        },
-        json={"message": "API rate limit exceeded"},
-    )
+    first = fake_github.add_pr(1)
+    run_breakfast(*_ORG_REPO, "--cache")
+    first.state = STATE_CLOSED
+    fake_github.add_pr(10)
+    fake_github.add_pr(11)
+    fake_github.fail(FAIL_RATE_LIMIT, path="/repos/org/repo/pulls/11")
 
-    result = CliRunner().invoke(
-        cli.breakfast,
-        [
-            "-o",
-            "org",
-            "-r",
-            "repo",
-            "--cache",
-            "--refresh",
-            "--workers",
-            "1",
-        ],
-    )
+    result = run_breakfast(*_ORG_REPO, "--cache", "--refresh", "--workers", "1")
+    offline = run_breakfast(*_ORG_REPO, "--offline")
 
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert "PR number 1" in result.stdout
     assert "PR number 10" not in result.stdout
-    assert (
-        cache.cache_path("org", "repo", token="token-123").read_text()
-        == original_payload
-    )
+    assert "PR number 1" in offline.stdout, "the snapshot on disk is unchanged"
+    assert "PR number 10" not in offline.stdout
 
 
 def test_check_enrichment_rate_limit_restores_cached_statuses(
-    monkeypatch, tmp_path, requests_mock
+    fake_github, run_breakfast
 ):
     """Rate limiting during cache enrichment returns coherent cached defaults."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    cache.write_pr_cache("org", "repo", [_make_pr_detail(1)], token="token-123")
-    requests_mock.get(
-        f"{api.GITHUB_API_URL}/repos/org/repo/commits/abc123/check-runs",
-        status_code=403,
-        headers={
-            "X-RateLimit-Remaining": "0",
-            "X-RateLimit-Reset": "1783941577",
-        },
-        json={"message": "API rate limit exceeded"},
-    )
+    fake_github.add_pr(1)
+    run_breakfast(*_ORG_REPO, "--cache")
+    fake_github.fail(FAIL_RATE_LIMIT, path="/repos/org/repo/commits/abc123/check-runs")
 
-    result = CliRunner().invoke(
-        cli.breakfast,
-        ["-o", "org", "-r", "repo", "--cache", "--checks"],
-    )
+    result = run_breakfast(*_ORG_REPO, "--cache", "--checks")
 
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert "PR number 1" in result.stdout
     assert "GitHub REST API rate limit exceeded" in result.stderr
 
 
 def test_approval_enrichment_rate_limit_restores_cached_statuses(
-    monkeypatch, tmp_path, requests_mock
+    fake_github, run_breakfast
 ):
     """Approval enrichment exhaustion restores coherent cached defaults."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    cache.write_pr_cache("org", "repo", [_make_pr_detail(1)], token="token-123")
-    requests_mock.get(
-        f"{api.GITHUB_API_URL}/repos/org/repo/pulls/1/reviews",
-        status_code=403,
-        headers={
-            "X-RateLimit-Remaining": "0",
-            "X-RateLimit-Reset": "1783941577",
-        },
-        json={"message": "API rate limit exceeded"},
-    )
+    fake_github.add_pr(1)
+    run_breakfast(*_ORG_REPO, "--cache")
+    fake_github.fail(FAIL_RATE_LIMIT)
 
-    result = CliRunner().invoke(
-        cli.breakfast,
-        ["-o", "org", "-r", "repo", "--cache", "--approvals"],
-    )
+    result = run_breakfast(*_ORG_REPO, "--cache", "--approvals")
 
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert "PR number 1" in result.stdout
-    assert "GitHub REST API rate limit exceeded" in result.stderr
+    assert "GitHub GraphQL API rate limit exceeded" in result.stderr
 
 
-def test_no_cache_flag_always_fetches(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
+def test_no_cache_flag_always_fetches(fake_github, run_breakfast):
+    fake_github.add_pr(1)
+    run_breakfast(*_ORG_REPO, "--cache")
+    searches_before = len(fake_github.searches)
 
-    # Pre-populate cache
-    cache.write_pr_cache("org", "repo", [_make_pr_detail(99)], token="token-123")
+    result = run_breakfast(*_ORG_REPO, "--no-cache")
 
-    api_called = []
-
-    def fake_get_prs(
-        _org, _repo, _s="open", _include_archived=False, _names_cache=None
-    ):
-        api_called.append(1)
-        return ["https://github.com/org/repo/pull/1"]
-
-    monkeypatch.setattr(cli, "get_github_prs", fake_get_prs)
-    monkeypatch.setattr(api, "make_github_api_request", lambda _: _make_pr_detail(1))
-
-    runner = CliRunner()
-    result = runner.invoke(cli.breakfast, ["-o", "org", "-r", "repo", "--no-cache"])
-
-    assert result.exit_code == 0
-    assert len(api_called) == 1, "get_github_prs must be called when --no-cache is set"
+    assert result.exit_code == 0, result.output
+    assert len(fake_github.searches) == searches_before + 1, "--no-cache searches"
 
 
-def test_no_cache_flag_writes_nothing(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
+def test_no_cache_flag_writes_nothing(fake_github, run_breakfast, cache_dir):
+    fake_github.add_pr(1)
 
-    monkeypatch.setattr(cli, "get_github_prs", lambda *a: [])
+    result = run_breakfast(*_ORG_REPO, "--no-cache")
 
-    runner = CliRunner()
-    result = runner.invoke(cli.breakfast, ["-o", "org", "-r", "repo", "--no-cache"])
-
-    assert result.exit_code == 0
-    assert list(tmp_path.glob("prs_*.json")) == []
+    assert result.exit_code == 0, result.output
+    assert "PR number 1" in result.stdout
+    assert [p for p in cache_dir.rglob("*") if p.is_file()] == []
 
 
 def test_invalid_cache_ttl_exits_with_code_1(monkeypatch):
@@ -3002,88 +2874,55 @@ def test_invalid_cache_ttl_exits_with_code_1(monkeypatch):
     assert "invalid" in result.stderr.lower() or "cache-ttl" in result.stderr.lower()
 
 
-def test_config_cache_ttl_respected(monkeypatch, tmp_path):
-    """cache-ttl = "5m" in config is honoured when no CLI flag given."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
+def test_config_cache_ttl_respected(fake_github, run_breakfast, fake_clock, tmp_path):
+    """cache-ttl from the config file decides when a cached run goes stale."""
+    fake_github.add_pr(1)
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text('cache = true\ncache-ttl = "10m"\n')
+    run_breakfast("--config", str(cfg_file), *_ORG_REPO)
 
-    # Simulate config returning cache = true and cache-ttl = "5m"
-    monkeypatch.setattr(
-        cli, "load_config", lambda _: {"cache": True, "cache-ttl": "5m"}
-    )
+    # Past the default five minutes, inside the configured ten: still cached.
+    fake_clock.tick(SEVEN_MINUTES)
+    before = fake_github.request_count
+    inside = run_breakfast("--config", str(cfg_file), *_ORG_REPO)
+    asked_inside = fake_github.requests_since(before)
 
-    cache.write_pr_cache("org", "repo", [_make_pr_detail(7)], token="token-123")
+    # Past the configured ten: fetched again.
+    fake_clock.tick(SEVEN_MINUTES)
+    before = fake_github.request_count
+    run_breakfast("--config", str(cfg_file), *_ORG_REPO)
 
-    api_called = []
-    monkeypatch.setattr(cli, "get_github_prs", lambda *a: api_called.append(1) or [])
-
-    runner = CliRunner()
-    result = runner.invoke(cli.breakfast, ["-o", "org", "-r", "repo"])
-
-    assert result.exit_code == 0
-    assert len(api_called) == 0, "cache-ttl from config should be honoured"
+    assert inside.exit_code == 0, inside.output
+    assert "PR number 1" in inside.stdout
+    assert asked_inside == 0, "cache-ttl from config should be honoured"
+    assert fake_github.requests_since(before) > 0, "and expire when it says"
 
 
-def test_corrupt_cache_falls_back_to_live_fetch(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
+def test_corrupt_cache_falls_back_to_live_fetch(fake_github, run_breakfast, cache_dir):
+    fake_github.add_pr(1)
+    run_breakfast(*_ORG_REPO, "--cache")
+    for path in cache_dir.rglob("*.json"):
+        path.write_text("}{bad json")
+    searches_before = len(fake_github.searches)
 
-    # Write corrupt cache file
-    path = cache.cache_path("org", "repo", token="token-123")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("}{bad json")
+    result = run_breakfast(*_ORG_REPO, "--cache")
 
-    api_called = []
-
-    def fake_get_prs(*a):
-        api_called.append(1)
-        return ["https://github.com/org/repo/pull/1"]
-
-    monkeypatch.setattr(cli, "get_github_prs", fake_get_prs)
-    monkeypatch.setattr(api, "make_github_api_request", lambda _: _make_pr_detail(1))
-
-    runner = CliRunner()
-    result = runner.invoke(cli.breakfast, ["-o", "org", "-r", "repo"])
-
-    assert result.exit_code == 0
-    assert len(api_called) == 1, "corrupt cache should fall back to live fetch"
+    assert result.exit_code == 0, result.output
+    assert len(fake_github.searches) == searches_before + 1, "fetched live instead"
     assert "PR number 1" in result.stdout
+    assert "Traceback" not in result.stderr
 
 
-def test_pr_results_grouped_by_repo(monkeypatch, tmp_path):
+def test_pr_results_grouped_by_repo(fake_github, run_breakfast):
     """PRs from multiple repos should appear grouped by repo name in the output."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
+    # Added in reverse-alphabetical order; sorting should fix this.
+    fake_github.add_pr(3, repo="zebra-service")
+    fake_github.add_pr(1, repo="alpha-service")
+    fake_github.add_pr(2, repo="alpha-service")
 
-    def make_pr(number, repo):
-        pr = _make_pr_detail(number)
-        pr["base"]["repo"]["name"] = repo
-        pr["html_url"] = f"https://github.com/org/{repo}/pull/{number}"
-        return pr
+    result = run_breakfast("-o", "org")
 
-    # Store PRs in reverse-alphabetical order; sorting should fix this
-    prs = [
-        make_pr(3, "zebra-service"),
-        make_pr(1, "alpha-service"),
-        make_pr(2, "alpha-service"),
-    ]
-    cache.write_pr_cache("org", "svc", prs, token="token-123")
-
-    runner = CliRunner()
-    result = runner.invoke(cli.breakfast, ["-o", "org", "-r", "svc", "--cache"])
-
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     alpha_pos = result.stdout.index("alpha-service")
     zebra_pos = result.stdout.index("zebra-service")
     assert alpha_pos < zebra_pos, "repos should appear in alphabetical order"
@@ -3111,131 +2950,63 @@ def test_refresh_prs_without_cache_exits_with_error(monkeypatch):
     assert "--cache" in result.stderr
 
 
-def test_refresh_ignores_cache_and_writes_fresh(monkeypatch, tmp_path):
+def test_refresh_ignores_cache_and_writes_fresh(fake_github, run_breakfast):
     """--refresh bypasses the cache read but still writes fresh data back."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
+    pr = fake_github.add_pr(1, title="Before")
+    run_breakfast(*_ORG_REPO, "--cache")
+    pr.title = "After"
 
-    # Pre-populate cache with stale data
-    cache.write_pr_cache("org", "repo", [_make_pr_detail(99)], token="token-123")
+    result = run_breakfast(*_ORG_REPO, "--cache", "--refresh")
+    before = fake_github.request_count
+    later = run_breakfast(*_ORG_REPO, "--cache")
 
-    api_called = []
-
-    def fake_get_prs(*a):
-        api_called.append(1)
-        return ["https://github.com/org/repo/pull/1"]
-
-    monkeypatch.setattr(cli, "get_github_prs", fake_get_prs)
-    monkeypatch.setattr(api, "make_github_api_request", lambda _: _make_pr_detail(1))
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli.breakfast, ["-o", "org", "-r", "repo", "--cache", "--refresh"]
-    )
-
-    assert result.exit_code == 0
-    assert len(api_called) == 1, "--refresh should always fetch fresh"
-    assert "PR number 1" in result.stdout
-    # Cache should now contain fresh data
-    cached = cache.read_pr_cache("org", "repo", 300, token="token-123")
-    assert cached is not None
-    assert cached["prs"][0]["number"] == 1
+    assert result.exit_code == 0, result.output
+    assert "After" in result.stdout
+    assert "After" in later.stdout, "the refreshed data was written back"
+    assert fake_github.requests_since(before) == 0
 
 
-def test_refresh_does_not_use_cached_data(monkeypatch, tmp_path):
+def test_refresh_does_not_use_cached_data(fake_github, run_breakfast):
     """--refresh must not serve stale data even when cache is warm."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
+    stale = fake_github.add_pr(99)
+    run_breakfast(*_ORG_REPO, "--cache")
+    stale.state = STATE_CLOSED
+    fake_github.add_pr(1)
 
-    cache.write_pr_cache("org", "repo", [_make_pr_detail(99)], token="token-123")
+    result = run_breakfast(*_ORG_REPO, "--cache", "--refresh")
 
-    monkeypatch.setattr(
-        cli, "get_github_prs", lambda *a: ["https://github.com/org/repo/pull/1"]
-    )
-    monkeypatch.setattr(api, "make_github_api_request", lambda _: _make_pr_detail(1))
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli.breakfast, ["-o", "org", "-r", "repo", "--cache", "--refresh"]
-    )
-
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert "PR number 99" not in result.stdout, "stale cached PR should not appear"
     assert "PR number 1" in result.stdout
 
 
-def test_refresh_prs_uses_graphql_cache_skips_pr_cache(monkeypatch, tmp_path):
+def test_refresh_prs_uses_graphql_cache_skips_pr_cache(fake_github, run_breakfast):
     """--refresh-prs uses the cached URL list but re-fetches PR details."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
-    monkeypatch.setattr(cli, "read_graphql_cache", cache.read_graphql_cache)
-    monkeypatch.setattr(cli, "write_graphql_cache", cache.write_graphql_cache)
+    pr = fake_github.add_pr(1, title="Before")
+    run_breakfast(*_ORG_REPO, "--cache")
+    pr.title = "After"
+    searches_before = len(fake_github.searches)
 
-    # Warm PR detail cache (stale) and GraphQL cache
-    cache.write_pr_cache("org", "repo", [_make_pr_detail(99)], token="token-123")
-    cache.write_graphql_cache(
-        "org",
-        "repo",
-        ["https://api.github.com/repos/org/repo/pulls/1"],
-        token="token-123",
-    )
+    result = run_breakfast(*_ORG_REPO, "--cache", "--refresh-prs")
 
-    graphql_called = []
-    monkeypatch.setattr(
-        cli, "get_github_prs", lambda *a: graphql_called.append(1) or []
-    )
-    monkeypatch.setattr(api, "make_github_api_request", lambda _: _make_pr_detail(1))
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli.breakfast, ["-o", "org", "-r", "repo", "--cache", "--refresh-prs"]
-    )
-
-    assert result.exit_code == 0
-    assert len(graphql_called) == 0, "--refresh-prs should use cached GraphQL result"
-    assert "PR number 99" not in result.stdout, "stale PR cache should be bypassed"
-    assert "PR number 1" in result.stdout
+    assert result.exit_code == 0, result.output
+    assert len(fake_github.searches) == searches_before, "the URL list is reused"
+    assert "Before" not in result.stdout, "stale PR details should be bypassed"
+    assert "After" in result.stdout
 
 
-def test_refresh_prs_writes_fresh_pr_cache(monkeypatch, tmp_path):
+def test_refresh_prs_writes_fresh_pr_cache(fake_github, run_breakfast):
     """--refresh-prs writes fresh PR details back to cache."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
-    monkeypatch.setattr(cli, "read_graphql_cache", cache.read_graphql_cache)
-    monkeypatch.setattr(cli, "write_graphql_cache", cache.write_graphql_cache)
+    pr = fake_github.add_pr(1, title="Before")
+    run_breakfast(*_ORG_REPO, "--cache")
+    pr.title = "After"
+    run_breakfast(*_ORG_REPO, "--cache", "--refresh-prs")
+    before = fake_github.request_count
 
-    cache.write_graphql_cache(
-        "org",
-        "repo",
-        ["https://api.github.com/repos/org/repo/pulls/1"],
-        token="token-123",
-    )
-    monkeypatch.setattr(cli, "get_github_prs", lambda *a: [])
-    monkeypatch.setattr(api, "make_github_api_request", lambda _: _make_pr_detail(1))
+    result = run_breakfast(*_ORG_REPO, "--cache")
 
-    runner = CliRunner()
-    runner.invoke(
-        cli.breakfast, ["-o", "org", "-r", "repo", "--cache", "--refresh-prs"]
-    )
-
-    cached = cache.read_pr_cache("org", "repo", 300, token="token-123")
-    assert cached is not None, "--refresh-prs should write fresh data to PR cache"
+    assert "After" in result.stdout
+    assert fake_github.requests_since(before) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -3243,290 +3014,100 @@ def test_refresh_prs_writes_fresh_pr_cache(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_per_repo_cache_hit_skips_fetch(monkeypatch, tmp_path):
-    """When per-repo cache has a fresh entry, that repo's PRs are not fetched."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_repo_pr_cache", cache.read_repo_pr_cache)
-    monkeypatch.setattr(cli, "write_repo_pr_cache", cache.write_repo_pr_cache)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
-    monkeypatch.setattr(cli, "read_graphql_cache", cache.read_graphql_cache)
-    monkeypatch.setattr(cli, "write_graphql_cache", cache.write_graphql_cache)
+def test_per_repo_cache_hit_skips_fetch(fake_github, run_breakfast):
+    """A repo's cached PR details answer a later run of a wider scope.
 
-    # Pre-populate the GraphQL URL cache and per-repo PR cache
-    cache.write_graphql_cache(
-        "org", "repo", ["https://github.com/org/repo/pull/42"], token="token-123"
-    )
-    cache.write_repo_pr_cache(
-        "org", "repo", [_make_pr_detail(42, repo="repo")], token="token-123"
-    )
+    The org-wide run misses the full cache and the URL list, which are kept
+    per scope, so it searches GitHub, but asks nothing about PR 42 itself.
+    """
+    fake_github.add_pr(42)
+    run_breakfast(*_ORG_REPO, "--cache")
+    searches_before = len(fake_github.searches)
+    paths_before = len(fake_github.rest_paths)
 
-    fetch_called = []
-    monkeypatch.setattr(cli, "get_github_prs", lambda *a: fetch_called.append(1) or [])
-
-    def _should_not_be_called(_url):
-        raise AssertionError("REST API should not be called on per-repo cache hit")
-
-    monkeypatch.setattr(api, "make_github_api_request", _should_not_be_called)
-
-    runner = CliRunner()
-    result = runner.invoke(cli.breakfast, ["-o", "org", "-r", "repo", "--cache"])
+    result = run_breakfast("-o", "org", "--cache")
 
     assert result.exit_code == 0, result.output
     assert "PR number 42" in result.stdout
-    assert len(fetch_called) == 0
+    assert len(fake_github.searches) > searches_before
+    assert "/repos/org/repo/pulls/42" not in fake_github.rest_paths[paths_before:]
 
 
-def test_per_repo_cache_partial_hit(monkeypatch, tmp_path):
+def test_per_repo_cache_partial_hit(fake_github, run_breakfast):
     """When one repo is cached and another is not, only the uncached repo is fetched."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_repo_pr_cache", cache.read_repo_pr_cache)
-    monkeypatch.setattr(cli, "write_repo_pr_cache", cache.write_repo_pr_cache)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
-    monkeypatch.setattr(cli, "read_graphql_cache", cache.read_graphql_cache)
-    monkeypatch.setattr(cli, "write_graphql_cache", cache.write_graphql_cache)
+    fake_github.add_pr(1, repo="repo-a")
+    fake_github.add_pr(2, repo="repo-b")
+    run_breakfast("-o", "org", "-r", "repo-a", "--cache")
+    paths_before = len(fake_github.rest_paths)
 
-    # repo-a is cached, repo-b is not
-    cache.write_graphql_cache(
-        "org",
-        "",
-        [
-            "https://github.com/org/repo-a/pull/1",
-            "https://github.com/org/repo-b/pull/2",
-        ],
-        token="token-123",
-    )
-    cache.write_repo_pr_cache(
-        "org", "repo-a", [_make_pr_detail(1, repo="repo-a")], token="token-123"
-    )
-
-    fetched_urls = []
-
-    def fake_rest(url):
-        # fetch_pr_detail converts https://github.com/org/repo-b/pull/2 →
-        # /repos/org/repo-b/pulls/2
-        fetched_urls.append(url)
-        if "repo-b" in url and "2" in url:
-            return _make_pr_detail(2, repo="repo-b")
-        raise AssertionError(f"unexpected REST URL: {url}")
-
-    monkeypatch.setattr(cli, "get_github_prs", lambda *a: [])
-    monkeypatch.setattr(api, "make_github_api_request", fake_rest)
-
-    runner = CliRunner()
-    result = runner.invoke(cli.breakfast, ["-o", "org", "-r", "", "--cache"])
+    result = run_breakfast("-o", "org", "--cache")
 
     assert result.exit_code == 0, result.output
     assert "PR number 1" in result.stdout
     assert "PR number 2" in result.stdout
-    # Only repo-b's PR should have been fetched via REST
-    assert any("repo-b" in u for u in fetched_urls)
-    assert not any("repo-a" in u for u in fetched_urls)
+    fetched = fake_github.rest_paths[paths_before:]
+    assert "/repos/org/repo-b/pulls/2" in fetched
+    assert "/repos/org/repo-a/pulls/1" not in fetched
 
 
-def test_per_repo_cache_writes_after_fetch(monkeypatch, tmp_path):
-    """After fetching fresh PRs, a per-repo cache file is written for each repo."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_repo_pr_cache", cache.read_repo_pr_cache)
-    monkeypatch.setattr(cli, "write_repo_pr_cache", cache.write_repo_pr_cache)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
-
-    monkeypatch.setattr(
-        cli,
-        "get_github_prs",
-        lambda *a: ["https://github.com/org/myrepo/pull/7"],
-    )
-    monkeypatch.setattr(
-        api,
-        "make_github_api_request",
-        lambda _: _make_pr_detail(7, repo="myrepo"),
-    )
-
-    runner = CliRunner()
-    result = runner.invoke(cli.breakfast, ["-o", "org", "-r", "myrepo", "--cache"])
-
-    assert result.exit_code == 0, result.output
-    cached = cache.read_repo_pr_cache("org", "myrepo", 300, token="token-123")
-    assert cached is not None, "per-repo cache should be written after fetch"
-    assert len(cached["prs"]) == 1
-    assert cached["prs"][0]["number"] == 7
-
-
-def test_per_repo_cache_expired_triggers_refetch(monkeypatch, tmp_path):
+def test_per_repo_cache_expired_triggers_refetch(
+    fake_github, run_breakfast, fake_clock
+):
     """An expired per-repo cache entry causes a fresh fetch for that repo."""
-    import json as _json
-    from datetime import timedelta
+    pr = fake_github.add_pr(5, title="Before")
+    run_breakfast(*_ORG_REPO, "--cache")
+    pr.title = "After"
+    fake_clock.tick(TEN_MINUTES)
 
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_repo_pr_cache", cache.read_repo_pr_cache)
-    monkeypatch.setattr(cli, "write_repo_pr_cache", cache.write_repo_pr_cache)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
-    monkeypatch.setattr(cli, "read_graphql_cache", cache.read_graphql_cache)
-    monkeypatch.setattr(cli, "write_graphql_cache", cache.write_graphql_cache)
-
-    # Write per-repo cache, then backdate it to expire
-    cache.write_graphql_cache(
-        "org", "repo", ["https://github.com/org/repo/pull/5"], token="token-123"
-    )
-    cache.write_repo_pr_cache(
-        "org", "repo", [_make_pr_detail(99, repo="repo")], token="token-123"
-    )
-    path = cache.repo_pr_cache_path("org", "repo", token="token-123")
-    data = _json.loads(path.read_text())
-    from datetime import datetime, timezone
-
-    old_time = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
-    data["fetched_at"] = old_time
-    path.write_text(_json.dumps(data))
-
-    fetch_calls = []
-    monkeypatch.setattr(cli, "get_github_prs", lambda *a: [])
-    monkeypatch.setattr(
-        api,
-        "make_github_api_request",
-        lambda _: fetch_calls.append(1) or _make_pr_detail(5, repo="repo"),
-    )
-
-    runner = CliRunner()
-    result = runner.invoke(cli.breakfast, ["-o", "org", "-r", "repo", "--cache"])
+    result = run_breakfast("-o", "org", "--cache")
 
     assert result.exit_code == 0, result.output
-    assert len(fetch_calls) >= 1, "expired per-repo cache should trigger a fresh fetch"
-    assert "PR number 5" in result.stdout
+    assert "After" in result.stdout, "expired per-repo cache should be refetched"
 
 
-def _wire_cache(monkeypatch, tmp_path):
-    """Point the CLI at a real on-disk cache rooted in tmp_path."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    for name in (
-        "read_repo_pr_cache",
-        "write_repo_pr_cache",
-        "read_pr_cache",
-        "write_pr_cache",
-        "read_graphql_cache",
-        "write_graphql_cache",
-    ):
-        monkeypatch.setattr(cli, name, getattr(cache, name))
+def test_refresh_bypasses_per_repo_cache(fake_github, run_breakfast):
+    """--refresh must not read the per-repo cache; it re-fetches every URL."""
+    pr = fake_github.add_pr(42)
+    run_breakfast(*_ORG_REPO, "--cache")
+    pr.title = "FRESHLY FETCHED 42"
 
-
-def test_refresh_bypasses_per_repo_cache(monkeypatch, tmp_path):
-    """--refresh must not read pr_repo_*.json; it re-fetches every URL."""
-    _wire_cache(monkeypatch, tmp_path)
-
-    # Per-repo cache holds a stale copy of PR 42.
-    cache.write_repo_pr_cache(
-        "org", "repo", [_make_pr_detail(42, repo="repo")], token=cli.SECRET_GITHUB_TOKEN
-    )
-
-    monkeypatch.setattr(
-        cli, "get_github_prs", lambda *a: ["https://github.com/org/repo/pull/42"]
-    )
-    fetch_calls = []
-
-    def _fresh(_url):
-        fetch_calls.append(1)
-        detail = _make_pr_detail(42, repo="repo")
-        detail["title"] = "FRESHLY FETCHED 42"
-        return detail
-
-    monkeypatch.setattr(api, "make_github_api_request", _fresh)
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli.breakfast, ["-o", "org", "-r", "repo", "--cache", "--refresh"]
-    )
+    result = run_breakfast("-o", "org", "--cache", "--refresh")
 
     assert result.exit_code == 0, result.output
-    assert len(fetch_calls) >= 1, "--refresh should re-fetch, not serve the repo cache"
     assert "FRESHLY FETCHED 42" in result.stdout
     assert "PR number 42" not in result.stdout
 
 
-def test_per_repo_cache_drops_prs_absent_from_url_list(monkeypatch, tmp_path):
+def test_per_repo_cache_drops_prs_absent_from_url_list(fake_github, run_breakfast):
     """A cached PR that is no longer in the fresh URL list is not displayed."""
-    _wire_cache(monkeypatch, tmp_path)
+    fake_github.add_pr(42)
+    closed = fake_github.add_pr(99)
+    run_breakfast(*_ORG_REPO, "--cache")
+    closed.state = STATE_CLOSED
+    paths_before = len(fake_github.rest_paths)
 
-    # The URL list knows only about 42; the repo cache still holds closed PR 99.
-    cache.write_graphql_cache(
-        "org",
-        "repo",
-        ["https://github.com/org/repo/pull/42"],
-        token=cli.SECRET_GITHUB_TOKEN,
-    )
-    cache.write_repo_pr_cache(
-        "org",
-        "repo",
-        [_make_pr_detail(42, repo="repo"), _make_pr_detail(99, repo="repo")],
-        token=cli.SECRET_GITHUB_TOKEN,
-    )
-
-    monkeypatch.setattr(cli, "get_github_prs", lambda *a: [])
-
-    def _should_not_fetch(_url):
-        raise AssertionError("no fetch expected: PR 42 is cached")
-
-    monkeypatch.setattr(api, "make_github_api_request", _should_not_fetch)
-
-    runner = CliRunner()
-    result = runner.invoke(cli.breakfast, ["-o", "org", "-r", "repo", "--cache"])
+    result = run_breakfast("-o", "org", "--cache")
 
     assert result.exit_code == 0, result.output
     assert "PR number 42" in result.stdout
     assert "PR number 99" not in result.stdout
+    assert fake_github.rest_paths[paths_before:] == [], "PR 42 came from the cache"
 
 
-def test_per_repo_cache_fetches_urls_missing_from_cache(monkeypatch, tmp_path):
+def test_per_repo_cache_fetches_urls_missing_from_cache(fake_github, run_breakfast):
     """A URL in the list but absent from an in-TTL repo cache is still fetched."""
-    _wire_cache(monkeypatch, tmp_path)
+    fake_github.add_pr(42)
+    run_breakfast(*_ORG_REPO, "--cache")
+    fake_github.add_pr(43)
+    paths_before = len(fake_github.rest_paths)
 
-    # The URL list has 42 and 43; the repo cache only covers 42.
-    cache.write_graphql_cache(
-        "org",
-        "repo",
-        [
-            "https://github.com/org/repo/pull/42",
-            "https://github.com/org/repo/pull/43",
-        ],
-        token=cli.SECRET_GITHUB_TOKEN,
-    )
-    cache.write_repo_pr_cache(
-        "org", "repo", [_make_pr_detail(42, repo="repo")], token=cli.SECRET_GITHUB_TOKEN
-    )
-
-    monkeypatch.setattr(cli, "get_github_prs", lambda *a: [])
-    fetched = []
-
-    def _fetch(url):
-        fetched.append(url)
-        return _make_pr_detail(43, repo="repo")
-
-    monkeypatch.setattr(api, "make_github_api_request", _fetch)
-
-    runner = CliRunner()
-    result = runner.invoke(cli.breakfast, ["-o", "org", "-r", "repo", "--cache"])
+    result = run_breakfast("-o", "org", "--cache")
 
     assert result.exit_code == 0, result.output
     assert "PR number 42" in result.stdout, "cached PR should still be served"
     assert "PR number 43" in result.stdout, "missing PR should be fetched"
-    assert len(fetched) == 1, f"only the missing URL should be fetched, got {fetched}"
+    fetched = [p for p in fake_github.rest_paths[paths_before:] if "/pulls/" in p]
+    assert fetched == ["/repos/org/repo/pulls/43"], "only the missing URL is fetched"
 
 
 # ---------------------------------------------------------------------------
@@ -5069,55 +4650,23 @@ def test_owner_not_found_exits_cleanly(monkeypatch, tmp_path):
     assert "Traceback" not in result.output
 
 
-def test_graphql_resource_limit_aborts_without_partial_output_or_cache(monkeypatch):
-    calls = []
-    cache_writes = []
+def test_graphql_resource_limit_aborts_without_partial_output_or_cache(
+    fake_github, run_breakfast, cache_dir
+):
+    fake_github.add_pr(1, owner="first-owner")
+    fake_github.add_pr(2, owner="second-owner")
+    fake_github.fail(FAIL_RESOURCE_LIMITS, owner="second-owner")
 
-    def fake_get_prs(
-        owner, _filters, _state, _include_archived=False, _names_cache=None
-    ):
-        calls.append(owner)
-        if owner == "second-owner":
-            raise api.GitHubGraphQLResourceLimitError(
-                [
-                    {
-                        "type": "RESOURCE_LIMITS_EXCEEDED",
-                        "path": [
-                            "repositoryOwner",
-                            "repositories",
-                            "nodes",
-                            index,
-                            "url",
-                        ],
-                        "message": "Resource limits for this query exceeded.",
-                    }
-                    for index in range(500)
-                ]
-            )
-        return ["https://github.com/first-owner/repo/pull/1"]
+    result = run_breakfast("-o", "first-owner", "-o", "second-owner", "--cache")
 
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "tok")
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cli, "get_github_prs", fake_get_prs)
-    monkeypatch.setattr(
-        cli,
-        "write_graphql_cache",
-        lambda *args: cache_writes.append(args),
-    )
-
-    result = CliRunner().invoke(
-        cli.breakfast,
-        ["-o", "first-owner", "-o", "second-owner", "--cache"],
-    )
-
-    assert result.exit_code == 1
-    assert calls == ["first-owner", "second-owner"]
-    assert cache_writes == []
+    assert result.exit_code == EXIT_FAILURE
     assert result.stdout == ""
     assert "exceeded resource limits" in result.stderr
     assert result.stderr.count("RESOURCE_LIMITS_EXCEEDED") == 0
-    assert len(result.stderr) < 300
+    assert len(result.stderr) < MAX_RESOURCE_LIMIT_MESSAGE_LENGTH
     assert "Traceback" not in result.output
+    assert not list(cache_dir.rglob("graphql_*.json")), "no URL list is cached"
+    assert not list(cache_dir.rglob("prs_*.json")), "no result is cached"
 
 
 def test_other_graphql_errors_exit_cleanly(monkeypatch):
@@ -5664,106 +5213,59 @@ def test_columns_config_plain_string_list(monkeypatch, tmp_path):
     assert "Author" not in result.stdout
 
 
-def test_cli_offline_flag_loads_from_cache(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
+def test_cli_offline_flag_loads_from_cache(fake_github, run_breakfast, fake_clock):
+    fake_github.add_pr(1)
+    run_breakfast(*_ORG_REPO, "--cache")
+    fake_clock.tick(THREE_HOURS)
+    before = fake_github.request_count
 
-    # Pre-populate expired cache
-    pr_details = [_make_pr_detail(1)]
-    cache.write_pr_cache("org", "repo", pr_details, token="token-123")
+    result = run_breakfast(*_ORG_REPO, "--offline")
 
-    # Manually backdate cache fetched_at to 3 hours ago
-    path = cache.cache_path("org", "repo", token="token-123")
-    data = json.loads(path.read_text())
-    old_time = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
-    data["fetched_at"] = old_time
-    path.write_text(json.dumps(data))
-
-    api_called = []
-    monkeypatch.setattr(cli, "get_github_prs", lambda *a: api_called.append(1) or [])
-
-    runner = CliRunner()
-    result = runner.invoke(cli.breakfast, ["-o", "org", "-r", "repo", "--offline"])
-
-    assert result.exit_code == 0
-    assert len(api_called) == 0, "No network calls should be made in offline mode"
+    assert result.exit_code == 0, result.output
+    assert fake_github.requests_since(before) == 0, "offline asks GitHub nothing"
     assert "PR number 1" in result.stdout
     assert "🔌 Offline Mode: Displaying cached data from 3 hours ago." in result.stderr
 
 
-def test_cli_offline_flag_no_cache_fails(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
+def test_cli_offline_flag_no_cache_fails(fake_github, run_breakfast):
+    fake_github.add_pr(1)
 
-    runner = CliRunner()
-    result = runner.invoke(cli.breakfast, ["-o", "org", "-r", "repo", "--offline"])
+    result = run_breakfast(*_ORG_REPO, "--offline")
 
-    assert result.exit_code == 1
+    assert result.exit_code == EXIT_FAILURE
     assert "Error: Offline mode enabled, but no cached data was found." in result.stderr
+    assert fake_github.request_count == 0
 
 
-def test_cli_network_failure_falls_back_to_cache(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
+def test_cli_network_failure_falls_back_to_cache(
+    fake_github, run_breakfast, fake_clock, tmp_path
+):
+    fake_github.add_pr(1)
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text("cache = true\n")
+    run_breakfast("--config", str(cfg_file), *_ORG_REPO)
+    fake_clock.tick(TWO_HOURS)
+    fake_github.fail(FAIL_CONNECTION)
 
-    # Pre-populate expired cache
-    pr_details = [_make_pr_detail(1)]
-    cache.write_pr_cache("org", "repo", pr_details, token="token-123")
+    result = run_breakfast("--config", str(cfg_file), *_ORG_REPO)
 
-    # Manually backdate cache fetched_at to 2 hours ago
-    path = cache.cache_path("org", "repo", token="token-123")
-    data = json.loads(path.read_text())
-    old_time = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
-    data["fetched_at"] = old_time
-    path.write_text(json.dumps(data))
-
-    # Mock get_github_prs to simulate network connection error
-    def mock_get_prs(*args, **kwargs):
-        raise requests.exceptions.ConnectionError("Could not resolve host")
-
-    monkeypatch.setattr(cli, "get_github_prs", mock_get_prs)
-
-    runner = CliRunner()
-    result = runner.invoke(cli.breakfast, ["-o", "org", "-r", "repo"])
-
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert "PR number 1" in result.stdout
     assert "🔌 Offline Mode: Displaying cached data from 2 hours ago." in result.stderr
 
 
 def test_lost_connection_with_expired_cache_uses_the_cached_login(
-    monkeypatch, tmp_path
+    fake_github, run_breakfast, fake_clock
 ):
     """The connection-error fallback applies --mine-only like the others do."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "alice-token")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    _alice_and_bob_cached(age=timedelta(hours=2))
-    cache.write_cached_user_login("alice-token", "alice")
+    _alice_and_bob(fake_github)
+    run_breakfast(*_ORG_REPO, "--cache", "--mine-only")
+    fake_clock.tick(TWO_HOURS)
+    fake_github.fail(FAIL_CONNECTION)
 
-    def unreachable(*_args, **_kwargs):
-        raise requests.exceptions.ConnectionError("Could not resolve host")
+    result = run_breakfast(*_ORG_REPO, "--cache", "--mine-only")
 
-    monkeypatch.setattr(cli, "get_authenticated_user_login", unreachable)
-    monkeypatch.setattr(cli, "get_github_prs", unreachable)
-
-    result = CliRunner().invoke(
-        cli.breakfast, ["-o", "org", "-r", "repo", "--cache", "--mine-only"]
-    )
-
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert "PR number 1" in result.stdout
     assert "Bob PR" not in result.stdout
     assert "could not be applied" not in result.stderr
@@ -5785,73 +5287,37 @@ def test_debug_summary_does_not_call_a_secondary_limit_exhausted(capsys):
     assert f"REST rate limit:   throttled ({remaining} requests remaining)" in err
 
 
-def test_cli_offline_mode_does_not_write_cache(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
-
-    # Pre-populate cache
-    pr_details = [_make_pr_detail(1)]
-    cache.write_pr_cache("org", "repo", pr_details, token="token-123")
-    path = cache.cache_path("org", "repo", token="token-123")
-
-    # Change file contents and get timestamp
-    data = json.loads(path.read_text())
-    old_time = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat()
-    data["fetched_at"] = old_time
-    path.write_text(json.dumps(data))
-
-    # Track writes
-    write_called = []
-    original_write = cache.write_pr_cache
-
-    def tracked_write(*args, **kwargs):
-        write_called.append(1)
-        return original_write(*args, **kwargs)
-
-    monkeypatch.setattr(cache, "write_pr_cache", tracked_write)
-    monkeypatch.setattr(cli, "write_pr_cache", tracked_write)
-
-    # Run CLI in offline mode
-    runner = CliRunner()
-    result = runner.invoke(cli.breakfast, ["-o", "org", "-r", "repo", "--offline"])
-
-    assert result.exit_code == 0
-    assert len(write_called) == 0, "Should not write to cache in offline mode"
-
-    # Confirm cache file hasn't been updated/overwritten
-    data_after = json.loads(path.read_text())
-    assert data_after["fetched_at"] == old_time
+def _cache_files(cache_dir):
+    """Every cache file, with its bytes and modification time."""
+    return {
+        path: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in cache_dir.rglob("*")
+        if path.is_file()
+    }
 
 
-def test_cli_offline_mode_mine_only_no_cached_login_warns(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
-    monkeypatch.setattr(cli, "read_cached_user_login", cache.read_cached_user_login)
+def test_cli_offline_mode_does_not_write_cache(
+    fake_github, run_breakfast, fake_clock, cache_dir
+):
+    fake_github.add_pr(1)
+    run_breakfast(*_ORG_REPO, "--cache")
+    on_disk = _cache_files(cache_dir)
+    fake_clock.tick(TWO_HOURS)
 
-    # Pre-populate expired cache (no user.json — simulates first-time offline run)
-    pr_details = [_make_pr_detail(1)]
-    cache.write_pr_cache("org", "repo", pr_details, token="token-123")
-    path = cache.cache_path("org", "repo", token="token-123")
-    data = json.loads(path.read_text())
-    old_time = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
-    data["fetched_at"] = old_time
-    path.write_text(json.dumps(data))
+    result = run_breakfast(*_ORG_REPO, "--offline")
 
-    runner = CliRunner()
-    result = runner.invoke(
-        cli.breakfast,
-        ["-o", "org", "-r", "repo", "--offline", "--mine-only"],
-    )
+    assert result.exit_code == 0, result.output
+    assert _cache_files(cache_dir) == on_disk, "offline must leave the cache alone"
 
-    assert result.exit_code == 0
+
+def test_cli_offline_mode_mine_only_no_cached_login_warns(fake_github, run_breakfast):
+    # A cached run without --mine-only never asked who the user is.
+    fake_github.add_pr(1)
+    run_breakfast(*_ORG_REPO, "--cache")
+
+    result = run_breakfast(*_ORG_REPO, "--offline", "--mine-only")
+
+    assert result.exit_code == 0, result.output
     assert "PR number 1" in result.stdout
     expected_msg = (
         "--mine-only could not be applied because the current user login is not "
@@ -5860,155 +5326,70 @@ def test_cli_offline_mode_mine_only_no_cached_login_warns(monkeypatch, tmp_path)
     assert expected_msg in result.stderr
 
 
-def test_cli_mine_only_online_persists_login(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "write_cached_user_login", cache.write_cached_user_login)
-    monkeypatch.setattr(cli, "get_authenticated_user_login", lambda: "alice")
+def test_cli_mine_only_online_persists_login(fake_github, run_breakfast):
+    """A live --mine-only run keeps the login, so offline can filter by it."""
+    _alice_and_bob(fake_github)
+    run_breakfast(*_ORG_REPO, "--mine-only")
+    # The live run above was uncached; this one caches PRs without asking /user.
+    run_breakfast(*_ORG_REPO, "--cache")
 
-    def fake_get_prs(
-        _org, _repo_filter, _state="open", _include_archived=False, _names_cache=None
-    ):
-        return ["https://github.com/org/repo/pull/1"]
+    result = run_breakfast(*_ORG_REPO, "--offline", "--mine-only")
 
-    def fake_api_request(path):
-        return {
-            "base": {"repo": {"name": "repo", "owner": {"login": "org"}}},
-            "head": {"sha": "abc123"},
-            "mergeable": True,
-            "mergeable_state": "clean",
-            "additions": 1,
-            "deletions": 0,
-            "title": "Alice PR",
-            "user": {"login": "alice"},
-            "state": "open",
-            "changed_files": 1,
-            "commits": 1,
-            "review_comments": 0,
-            "created_at": "2026-01-10T00:00:00Z",
-            "html_url": "https://github.com/org/repo/pull/1",
-            "number": 1,
-            "id": 1001,
-            "labels": [],
-            "requested_reviewers": [],
-            "draft": False,
-        }
-
-    monkeypatch.setattr(cli, "get_github_prs", fake_get_prs)
-    monkeypatch.setattr(api, "make_github_api_request", fake_api_request)
-
-    runner = CliRunner()
-    result = runner.invoke(cli.breakfast, ["-o", "org", "-r", "repo", "--mine-only"])
-
-    assert result.exit_code == 0
-    assert cache.read_cached_user_login("token-123") == "alice"
-
-
-def test_cli_offline_mine_only_with_cached_login_filters(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
-    monkeypatch.setattr(cli, "read_cached_user_login", cache.read_cached_user_login)
-
-    cache.write_cached_user_login("token-123", "alice")
-
-    alice_pr = _make_pr_detail(1)  # default author is alice
-    bob_pr = {**_make_pr_detail(2), "user": {"login": "bob"}}
-    cache.write_pr_cache("org", "repo", [alice_pr, bob_pr], token="token-123")
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli.breakfast,
-        ["-o", "org", "-r", "repo", "--offline", "--mine-only"],
-    )
-
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert "PR number 1" in result.stdout
-    assert "PR number 2" not in result.stdout
+    assert "Bob PR" not in result.stdout
     assert "could not be applied" not in result.stderr
 
 
-def test_cli_offline_mine_only_ignores_another_tokens_login(monkeypatch, tmp_path):
-    """After switching tokens, offline warns rather than filter as someone else."""
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "home-token")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "read_cached_user_login", cache.read_cached_user_login)
+def test_cli_offline_mine_only_with_cached_login_filters(fake_github, run_breakfast):
+    _alice_and_bob(fake_github)
+    run_breakfast(*_ORG_REPO, "--cache", "--mine-only")
 
-    cache.write_cached_user_login("work-token", "alice")
-    alice_pr = _make_pr_detail(1)
-    bob_pr = {**_make_pr_detail(2), "user": {"login": "bob"}}
-    cache.write_pr_cache("org", "repo", [alice_pr, bob_pr], token="home-token")
+    result = run_breakfast(*_ORG_REPO, "--offline", "--mine-only")
 
-    result = CliRunner().invoke(
-        cli.breakfast, ["-o", "org", "-r", "repo", "--offline", "--mine-only"]
-    )
-
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert "PR number 1" in result.stdout
-    assert "PR number 2" in result.stdout
+    assert "Bob PR" not in result.stdout
+    assert "could not be applied" not in result.stderr
+
+
+def test_cli_offline_mine_only_ignores_another_tokens_login(fake_github, run_breakfast):
+    """After switching tokens, offline warns rather than filter as someone else."""
+    _alice_and_bob(fake_github)
+    fake_github.add_account(BOB_TOKEN, "bob")
+    # alice's token learns its login; bob's token only caches PRs.
+    run_breakfast(*_ORG_REPO, "--mine-only")
+    fake_github.sign_in(BOB_TOKEN)
+    run_breakfast(*_ORG_REPO, "--cache")
+
+    result = run_breakfast(*_ORG_REPO, "--offline", "--mine-only")
+
+    assert result.exit_code == 0, result.output
+    assert "PR number 1" in result.stdout
+    assert "Bob PR" in result.stdout
     assert "--mine-only could not be applied" in result.stderr
 
 
-def test_cli_offline_respects_no_age_flag(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
+def test_cli_offline_respects_no_age_flag(fake_github, run_breakfast, fake_clock):
+    fake_github.add_pr(1)
+    run_breakfast(*_ORG_REPO, "--cache")
+    fake_clock.tick(TWO_HOURS)
 
-    pr_details = [_make_pr_detail(1)]
-    cache.write_pr_cache("org", "repo", pr_details, token="token-123")
+    result = run_breakfast(*_ORG_REPO, "--offline")
 
-    path = cache.cache_path("org", "repo", token="token-123")
-    data = json.loads(path.read_text())
-    old_time = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
-    data["fetched_at"] = old_time
-    path.write_text(json.dumps(data))
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli.breakfast,
-        ["-o", "org", "-r", "repo", "--offline"],
-    )
-
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert "PR number 1" in result.stdout
     assert "Age" not in result.stdout
 
 
-def test_cli_offline_respects_age_flag(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
+def test_cli_offline_respects_age_flag(fake_github, run_breakfast, fake_clock):
+    fake_github.add_pr(1)
+    run_breakfast(*_ORG_REPO, "--cache")
+    fake_clock.tick(TWO_HOURS)
 
-    pr_details = [_make_pr_detail(1)]
-    cache.write_pr_cache("org", "repo", pr_details, token="token-123")
+    result = run_breakfast(*_ORG_REPO, "--offline", "--age")
 
-    path = cache.cache_path("org", "repo", token="token-123")
-    data = json.loads(path.read_text())
-    old_time = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
-    data["fetched_at"] = old_time
-    path.write_text(json.dumps(data))
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli.breakfast,
-        ["-o", "org", "-r", "repo", "--offline", "--age"],
-    )
-
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert "PR number 1" in result.stdout
     assert "Age" in result.stdout
 
@@ -7051,30 +6432,23 @@ def test_include_archived_config_key_reaches_discovery(monkeypatch, tmp_path):
     assert seen == [True]
 
 
-def test_include_archived_does_not_share_the_url_list_cache(monkeypatch, tmp_path):
+def test_include_archived_does_not_share_the_url_list_cache(fake_github, run_breakfast):
     """A URL list cached without archived repos must not answer a run with them."""
-    seen = _record_include_archived(monkeypatch)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
-    monkeypatch.setattr(cli, "read_graphql_cache", cache.read_graphql_cache)
-    monkeypatch.setattr(cli, "write_graphql_cache", cache.write_graphql_cache)
-    default_urls = ["https://github.com/org/repo/pull/99"]
-    cache.write_graphql_cache(
-        "org", "repo", default_urls, token=cli.SECRET_GITHUB_TOKEN
-    )
+    fake_github.add_pr(1, repo="live")
+    fake_github.add_pr(2, repo="attic")
+    fake_github.archive("attic")
+    run_breakfast("-o", "org", "--cache")
+    searches_before = len(fake_github.searches)
 
-    result = CliRunner().invoke(
-        cli.breakfast,
-        ["-o", "org", "-r", "repo", "--cache", "--refresh-prs", "--include-archived"],
+    result = run_breakfast(
+        "-o", "org", "--cache", "--refresh-prs", "--include-archived"
     )
+    default_again = run_breakfast("-o", "org", "--cache")
 
-    assert result.exit_code == 0
-    assert seen == [True], "the default-mode URL list must not be reused"
-    assert (
-        cache.read_graphql_cache("org", "repo", 300, token=cli.SECRET_GITHUB_TOKEN)
-        == default_urls
-    )
+    assert result.exit_code == 0, result.output
+    assert len(fake_github.searches) == searches_before + 1, "searched afresh"
+    assert "PR number 2" in result.stdout
+    assert "PR number 2" not in default_again.stdout, "the default list is intact"
 
 
 # ---------------------------------------------------------------------------
@@ -7272,6 +6646,22 @@ def _stub_batched_approvals(monkeypatch, decisions):
     return rest_paths, graphql_calls
 
 
+def _three_reviewed_prs(fake_github):
+    """Put PRs 1-3 on GitHub, reviewed as ``_THREE_REVIEW_STATES`` says.
+
+    Each has its own head commit with one passing check, so check lookups
+    have something to find.
+    """
+    for number, (decision, reviews) in _THREE_REVIEW_STATES.items():
+        fake_github.add_pr(
+            number,
+            sha=f"sha{number}",
+            review_decision=decision,
+            reviews=reviews,
+            check_runs=[{"status": "completed", "conclusion": "success"}],
+        )
+
+
 _THREE_REVIEW_STATES = {
     1: ("APPROVED", [("bob", "APPROVED"), ("eve", "APPROVED")]),
     2: ("CHANGES_REQUESTED", [("bob", "CHANGES_REQUESTED")]),
@@ -7310,27 +6700,16 @@ def test_approval_lookups_scale_with_batches_not_prs(monkeypatch):
     assert not [p for p in rest_paths if p.endswith("/reviews")]
 
 
-def test_cached_prs_missing_approvals_are_batched_too(monkeypatch, tmp_path):
-    rest_paths, graphql_calls = _stub_batched_approvals(
-        monkeypatch, _THREE_REVIEW_STATES
-    )
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
-    cache.write_pr_cache(
-        "org",
-        "repo",
-        [_approval_pr(n) for n in (1, 2, 3)],
-        token=cli.SECRET_GITHUB_TOKEN,
-    )
+def test_cached_prs_missing_approvals_are_batched_too(fake_github, run_breakfast):
+    _three_reviewed_prs(fake_github)
+    run_breakfast(*_ORG_REPO, "--cache")
+    paths_before = len(fake_github.rest_paths)
 
-    result = CliRunner().invoke(
-        cli.breakfast, ["-o", "org", "-r", "repo", "--approvals", "--cache"]
-    )
+    result = run_breakfast(*_ORG_REPO, "--approvals", "--cache")
 
     assert result.exit_code == 0, result.output
-    assert len(graphql_calls) == 1
-    assert not [p for p in rest_paths if p.endswith("/reviews")]
+    assert fake_github.review_batches == 1
+    assert not [p for p in fake_github.rest_paths[paths_before:] if "/reviews" in p]
     assert "❌ changes" in result.stdout
     # The batch's progress gets its own finished line, not a stray emoji.
     assert re.search(r"Fetching approvals\.\.\.[^.\n]+\.\.\.Done\n", result.stderr)
@@ -7422,22 +6801,13 @@ def test_approval_lookups_drip_progress_for_every_pr(monkeypatch, capsys):
     assert capsys.readouterr().err.count("*") == len(prs)
 
 
-def test_the_check_lookups_announce_themselves_and_drip_progress(monkeypatch, tmp_path):
-    _stub_batched_approvals(monkeypatch, _THREE_REVIEW_STATES)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
-    monkeypatch.setattr(cli, "get_check_status", lambda *_args: "pass")
-    cache.write_pr_cache(
-        "org",
-        "repo",
-        [_approval_pr(n) for n in (1, 2, 3)],
-        token=cli.SECRET_GITHUB_TOKEN,
-    )
+def test_the_check_lookups_announce_themselves_and_drip_progress(
+    fake_github, run_breakfast
+):
+    _three_reviewed_prs(fake_github)
+    run_breakfast(*_ORG_REPO, "--cache")
 
-    result = CliRunner().invoke(
-        cli.breakfast, ["-o", "org", "-r", "repo", "--checks", "--cache"]
-    )
+    result = run_breakfast(*_ORG_REPO, "--checks", "--cache")
 
     assert result.exit_code == 0, result.output
     assert re.search(r"Fetching checks\.\.\.\*\*\*\.\.\.Done\n", result.stderr)
@@ -7507,23 +6877,12 @@ def test_the_approvals_phase_is_timed_in_the_log(monkeypatch, caplog):
     assert re.search(r"approvals_acquired pr_count=3 elapsed_ms=\d+", timings[0])
 
 
-def test_the_check_phase_is_timed_in_the_log(monkeypatch, tmp_path, caplog):
-    _stub_batched_approvals(monkeypatch, _THREE_REVIEW_STATES)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
-    monkeypatch.setattr(cli, "get_check_status", lambda *_args: "pass")
-    cache.write_pr_cache(
-        "org",
-        "repo",
-        [_approval_pr(n) for n in (1, 2, 3)],
-        token=cli.SECRET_GITHUB_TOKEN,
-    )
+def test_the_check_phase_is_timed_in_the_log(fake_github, run_breakfast, caplog):
+    _three_reviewed_prs(fake_github)
+    run_breakfast(*_ORG_REPO, "--cache")
 
     with caplog.at_level("INFO", logger="breakfast"):
-        result = CliRunner().invoke(
-            cli.breakfast, ["-o", "org", "-r", "repo", "--checks", "--cache"]
-        )
+        result = run_breakfast(*_ORG_REPO, "--checks", "--cache")
 
     assert result.exit_code == 0, result.output
     timings = [r.message for r in caplog.records if "checks_acquired" in r.message]
@@ -7595,23 +6954,11 @@ def test_the_live_processing_and_approvals_lines_are_both_closed(monkeypatch):
     )
 
 
-def test_every_cache_hit_phase_closes_its_progress_line(monkeypatch, tmp_path):
-    _stub_batched_approvals(monkeypatch, _THREE_REVIEW_STATES)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "read_pr_cache", cache.read_pr_cache)
-    monkeypatch.setattr(cli, "write_pr_cache", cache.write_pr_cache)
-    monkeypatch.setattr(cli, "get_check_status", lambda *_args: "pass")
-    cache.write_pr_cache(
-        "org",
-        "repo",
-        [_approval_pr(n) for n in (1, 2, 3)],
-        token=cli.SECRET_GITHUB_TOKEN,
-    )
+def test_every_cache_hit_phase_closes_its_progress_line(fake_github, run_breakfast):
+    _three_reviewed_prs(fake_github)
+    run_breakfast(*_ORG_REPO, "--cache")
 
-    result = CliRunner().invoke(
-        cli.breakfast,
-        ["-o", "org", "-r", "repo", "--approvals", "--checks", "--cache"],
-    )
+    result = run_breakfast(*_ORG_REPO, "--approvals", "--checks", "--cache")
 
     assert result.exit_code == 0, result.output
     assert _unclosed_progress_phases(result.stderr) == []
@@ -7622,65 +6969,60 @@ def test_every_cache_hit_phase_closes_its_progress_line(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _work_token_cached_a_pr(monkeypatch, tmp_path):
-    """Cache PR 1 under the work token, then switch the run to the home token."""
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    cache.write_pr_cache("org", "repo", [_make_pr_detail(1)], token="work-token")
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "home-token")
+def _work_token_cached_a_pr(fake_github, run_breakfast):
+    """Cache PR 1 with the work token, then sign in with the home token."""
+    fake_github.add_pr(1)
+    fake_github.add_account(WORK_TOKEN, "alice")
+    fake_github.sign_in(WORK_TOKEN)
+    run_breakfast(*_ORG_REPO, "--cache")
+    fake_github.sign_in(TOKEN)
 
 
-def test_another_tokens_cache_is_never_served(monkeypatch, tmp_path):
-    _work_token_cached_a_pr(monkeypatch, tmp_path)
-    fetched = []
-    monkeypatch.setattr(cli, "get_github_prs", lambda *a: fetched.append(1) or [])
+def test_another_tokens_cache_is_never_served(fake_github, run_breakfast):
+    _work_token_cached_a_pr(fake_github, run_breakfast)
+    searches_before = len(fake_github.searches)
 
-    result = CliRunner().invoke(cli.breakfast, ["-o", "org", "-r", "repo", "--cache"])
+    result = run_breakfast(*_ORG_REPO, "--cache")
 
     assert result.exit_code == 0, result.output
-    assert fetched == [1], "the home token must fetch live, not reuse work's cache"
-    assert "PR number 1" not in result.stdout
+    assert (
+        len(fake_github.searches) == searches_before + 1
+    ), "the home token must fetch live, not reuse work's cache"
+    assert fake_github.authorisations()[-1].endswith(TOKEN)
 
 
-def test_offline_never_serves_another_tokens_cache(monkeypatch, tmp_path):
-    _work_token_cached_a_pr(monkeypatch, tmp_path)
+def test_offline_never_serves_another_tokens_cache(fake_github, run_breakfast):
+    _work_token_cached_a_pr(fake_github, run_breakfast)
 
-    result = CliRunner().invoke(cli.breakfast, ["-o", "org", "-r", "repo", "--offline"])
+    result = run_breakfast(*_ORG_REPO, "--offline")
 
-    assert result.exit_code == 1
+    assert result.exit_code == EXIT_FAILURE
     assert result.stdout == ""
     assert "no cached data was found" in result.stderr
 
 
-def test_rate_limit_never_falls_back_to_another_tokens_cache(monkeypatch, tmp_path):
-    _work_token_cached_a_pr(monkeypatch, tmp_path)
+def test_rate_limit_never_falls_back_to_another_tokens_cache(
+    fake_github, run_breakfast
+):
+    _work_token_cached_a_pr(fake_github, run_breakfast)
+    fake_github.fail(FAIL_RATE_LIMIT)
 
-    def rate_limited(*_args):
-        raise api.GitHubRateLimitError("2026-09-24 10:00:00")
+    result = run_breakfast(*_ORG_REPO, "--cache")
 
-    monkeypatch.setattr(cli, "get_github_prs", rate_limited)
-
-    result = CliRunner().invoke(cli.breakfast, ["-o", "org", "-r", "repo", "--cache"])
-
-    assert result.exit_code == 1
+    assert result.exit_code == EXIT_FAILURE
     assert result.stdout == ""
     assert "no local cached data is available" in result.stderr
 
 
 def test_lost_connection_never_falls_back_to_another_tokens_cache(
-    monkeypatch, tmp_path
+    fake_github, run_breakfast
 ):
-    _work_token_cached_a_pr(monkeypatch, tmp_path)
+    _work_token_cached_a_pr(fake_github, run_breakfast)
+    fake_github.fail(FAIL_CONNECTION)
 
-    def lost_connection(*_args):
-        raise requests.exceptions.ConnectionError("Could not resolve host")
+    result = run_breakfast(*_ORG_REPO)
 
-    monkeypatch.setattr(cli, "get_github_prs", lost_connection)
-
-    result = CliRunner().invoke(cli.breakfast, ["-o", "org", "-r", "repo"])
-
-    assert result.exit_code == 1
+    assert result.exit_code == EXIT_FAILURE
     assert result.stdout == ""
     assert "Couldn't reach GitHub" in result.stderr
     assert "Offline Mode" not in result.stderr
@@ -7691,17 +7033,17 @@ def test_lost_connection_never_falls_back_to_another_tokens_cache(
 # ---------------------------------------------------------------------------
 
 
-def test_unscoped_cache_is_removed_once_with_a_warning(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", "token-123")
-    monkeypatch.setattr(cli, "BREAKFAST_ITEMS", ["*"])
-    monkeypatch.setattr(cli, "check_for_update", lambda **_kw: None)
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cli, "get_github_prs", lambda *a: [])
-    legacy = tmp_path / "prs_0123456789abcdef.json"
+def test_unscoped_cache_is_removed_once_with_a_warning(
+    fake_github, run_breakfast, cache_dir
+):
+    fake_github.add_repo("repo")
+    # A file an older build left on disk, before caches were scoped to a token.
+    cache_dir.mkdir(parents=True)
+    legacy = cache_dir / "prs_0123456789abcdef.json"
     legacy.write_text("{}")
 
-    first = CliRunner().invoke(cli.breakfast, ["-o", "org", "--no-cache", "--json"])
-    second = CliRunner().invoke(cli.breakfast, ["-o", "org", "--no-cache", "--json"])
+    first = run_breakfast("-o", "org", "--no-cache", "--json")
+    second = run_breakfast("-o", "org", "--no-cache", "--json")
 
     assert first.exit_code == 0, first.output
     assert not legacy.exists()

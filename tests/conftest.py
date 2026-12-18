@@ -8,6 +8,9 @@ from breakfast import api, cache, cli
 
 from .fake_github import TOKEN, FakeGitHub
 
+# The per-test cache directory, under each test's tmp_path.
+CACHE_DIR_NAME = "breakfast_cache"
+
 # Where the fake clock starts. Any fixed moment will do; this one, a Tuesday,
 # is outside every dated seasonal palette, so output keeps plain colours.
 FAKE_CLOCK_START = "2026-02-10T09:00:00Z"
@@ -20,7 +23,7 @@ HARNESS_PROGRESS_ITEM = "*"
 @pytest.fixture(autouse=True)
 def isolate_cache(tmp_path, monkeypatch):
     """Redirect the PR cache to a per-test temp dir so tests don't share cache state."""
-    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path / "breakfast_cache")
+    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path / CACHE_DIR_NAME)
     api.reset_api_stats()
     api.get_required_approving_review_count.cache_clear()
     # The shared GitHub slow-down pause must not leak between tests.
@@ -66,11 +69,15 @@ def fake_github(requests_mock, monkeypatch):
     with it. Both are pinned to the same placeholder, so a test sees exactly
     what one real token would produce.
     """
-    monkeypatch.setattr(api, "SECRET_GITHUB_TOKEN", TOKEN)
-    monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", TOKEN)
+
+    def use_token(token):
+        monkeypatch.setattr(api, "SECRET_GITHUB_TOKEN", token)
+        monkeypatch.setattr(cli, "SECRET_GITHUB_TOKEN", token)
+
+    use_token(TOKEN)
     monkeypatch.setattr(api, "BREAKFAST_ITEMS", [HARNESS_PROGRESS_ITEM])
     monkeypatch.setattr(cli, "BREAKFAST_ITEMS", [HARNESS_PROGRESS_ITEM])
-    return FakeGitHub(requests_mock)
+    return FakeGitHub(requests_mock, use_token)
 
 
 @pytest.fixture
@@ -102,3 +109,14 @@ def fake_clock(monkeypatch):
     with freeze_time(FAKE_CLOCK_START) as frozen:
         monkeypatch.setattr(time, "sleep", frozen.tick)
         yield frozen
+
+
+@pytest.fixture
+def cache_dir(tmp_path):
+    """The directory this test's cache lives in, as a user's would on disk.
+
+    For tests about the files themselves: one damaged on disk, or one an
+    older build left behind. Never use it to put the cache into a state a
+    run could produce; run the command instead.
+    """
+    return tmp_path / CACHE_DIR_NAME

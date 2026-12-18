@@ -19,3 +19,21 @@ Feature: Caching across separate processes
     Then the exit code is 0
     And stderr contains "Debug summary"
     And stderr reports at least 6 processed pull requests
+
+  # Issue #382: every state shared one cache entry, so a cached run of one
+  # state answered the next run of any other.
+  Scenario Outline: A cached run of one PR state does not answer another
+    Given the cache directory is empty
+    And I have run `breakfast -o mrsixw:breakfast-fixtures --include-archived --cache --fetch-state <cached> --format json --no-colour`
+    When I run `breakfast -o mrsixw:breakfast-fixtures --include-archived --cache --fetch-state <state> --format json --no-colour`
+    Then the exit code is 0
+    And stdout is valid JSON
+    And the JSON payload has <count> entries
+    And stdout contains "<shows>"
+
+    Examples:
+      | cached | state  | count | shows                  |
+      | all    | open   | 6     | Open PR with no labels |
+      | open   | closed | 1     | Closed without merging |
+      | open   | merged | 1     | Merged fixture PR      |
+      | open   | all    | 8     | Merged fixture PR      |

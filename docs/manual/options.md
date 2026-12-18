@@ -149,9 +149,18 @@ If the same login appears in both `--filter-author` and `--ignore-author`, **exc
 ### `--fetch-state`
 
 Control which PR states are **fetched** from GitHub. By default only open PRs are
-retrieved. Use this flag to include closed or merged PRs in your results.
+retrieved. Each value fetches only the PRs in that state, so only `all` mixes
+open PRs with the others.
 
-Accepted values: `open` (default), `closed`, `merged`, `all`.
+| Value | Fetches |
+| --- | --- |
+| `open` (default) | PRs that are still open |
+| `closed` | PRs closed **without** being merged |
+| `merged` | PRs that were merged |
+| `all` | every state, open included |
+
+Want everything that is no longer open? Use `all`: `closed` leaves out merged
+PRs.
 
 ```bash
 breakfast -o my-org -r platform --fetch-state closed    # closed PRs only
@@ -1123,6 +1132,11 @@ returned by the GraphQL search, a **per-repo** bundle of PR details, and the
 The repo-name list ignores `--cache-ttl`: repos change far less often than
 PRs. A repo created since the list was cached appears after 24 hours, or on the
 next `--refresh`.
+
+The URL list and the full PR cache are kept separately for each
+`--fetch-state`, so a run for one state never shows PRs cached by another.
+Per-repo bundles are shared between states, which is safe because they are
+reconciled against that run's URL list, as described next.
 
 A per-repo cache hit is always reconciled against the URL list for that run:
 cached PRs whose URL is no longer listed are dropped, and listed URLs the cache

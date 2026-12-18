@@ -43,6 +43,13 @@ def _config_line(sandbox, line):
         handle.write(line + "\n")
 
 
+@given(parsers.parse("I have run `breakfast {args}`"))
+def _ran_before(run_breakfast, args):
+    """An earlier run whose effects, such as the cache, the next run meets."""
+    earlier = run_breakfast(shlex.split(args))
+    assert earlier.returncode == 0, f"stderr was:\n{earlier.stderr}"
+
+
 @when(parsers.parse("I run `breakfast {args}`"), target_fixture="result")
 def _run_with_args(run_breakfast, args):
     return run_breakfast(shlex.split(args))

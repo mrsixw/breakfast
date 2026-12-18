@@ -21,8 +21,18 @@ from .fake_github import (
     FAIL_SECONDARY_RATE_LIMIT,
     GRAPHQL,
     STATE_CLOSED,
+    STATE_MERGED,
     TOKEN,
 )
+
+# The PR of each state in the fetch-state tests, and what each state finds.
+_OPEN_PR, _CLOSED_PR, _MERGED_PR = 1, 2, 3
+_FETCH_STATE_FINDS = {
+    "open": {_OPEN_PR},
+    "closed": {_CLOSED_PR},
+    "merged": {_MERGED_PR},
+    "all": {_OPEN_PR, _CLOSED_PR, _MERGED_PR},
+}
 
 # breakfast exits with 1 on every error; src names no constant for it.
 EXIT_FAILURE = 1
@@ -6449,6 +6459,98 @@ def test_include_archived_does_not_share_the_url_list_cache(fake_github, run_bre
     assert len(fake_github.searches) == searches_before + 1, "searched afresh"
     assert "PR number 2" in result.stdout
     assert "PR number 2" not in default_again.stdout, "the default list is intact"
+
+
+# ---------------------------------------------------------------------------
+# Fetch state (#382)
+# ---------------------------------------------------------------------------
+
+
+def _one_pr_of_each_state(fake_github):
+    fake_github.add_pr(_OPEN_PR)
+    fake_github.add_pr(_CLOSED_PR, state=STATE_CLOSED)
+    fake_github.add_pr(_MERGED_PR, state=STATE_MERGED)
+
+
+def _prs_shown(result):
+    return {
+        number
+        for number in (_OPEN_PR, _CLOSED_PR, _MERGED_PR)
+        if f"PR number {number}" in result.stdout
+    }
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        (first, second)
+        for first in _FETCH_STATE_FINDS
+        for second in _FETCH_STATE_FINDS
+        if first != second
+    ],
+)
+def test_a_fetch_state_is_never_answered_by_another_states_cache(
+    fake_github, run_breakfast, first, second
+):
+    """Each state finds its own PRs, even straight after a run of another."""
+    _one_pr_of_each_state(fake_github)
+    run_breakfast(*_ORG_REPO, "--cache", "--fetch-state", first)
+    searches_before = len(fake_github.searches)
+
+    result = run_breakfast(*_ORG_REPO, "--cache", "--fetch-state", second)
+
+    assert result.exit_code == 0, result.output
+    assert _prs_shown(result) == _FETCH_STATE_FINDS[second]
+    assert len(fake_github.searches) == searches_before + 1, "searched afresh"
+
+
+@pytest.mark.parametrize("state", ["closed", "merged", "all"])
+def test_refresh_prs_never_reuses_another_states_url_list(
+    fake_github, run_breakfast, state
+):
+    """--refresh-prs reuses the cached URL list, but only its own state's."""
+    _one_pr_of_each_state(fake_github)
+    run_breakfast(*_ORG_REPO, "--cache")
+    searches_before = len(fake_github.searches)
+
+    result = run_breakfast(
+        *_ORG_REPO, "--cache", "--refresh-prs", "--fetch-state", state
+    )
+
+    assert result.exit_code == 0, result.output
+    assert _prs_shown(result) == _FETCH_STATE_FINDS[state]
+    assert len(fake_github.searches) == searches_before + 1, "searched afresh"
+
+
+@pytest.mark.parametrize("state", list(_FETCH_STATE_FINDS))
+def test_a_repeat_run_of_a_fetch_state_is_served_from_its_cache(
+    fake_github, run_breakfast, state
+):
+    _one_pr_of_each_state(fake_github)
+    first = run_breakfast(*_ORG_REPO, "--cache", "--fetch-state", state)
+    requests_before = fake_github.request_count
+
+    second = run_breakfast(*_ORG_REPO, "--cache", "--fetch-state", state)
+
+    assert second.exit_code == 0, second.output
+    assert second.stdout == first.stdout
+    assert fake_github.request_count == requests_before, "no request on a hit"
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "open still open (default)",
+        "closed closed without being merged",
+        "merged merged",
+        "all every state, open included",
+    ],
+)
+def test_fetch_state_help_defines_each_state(run_breakfast, definition):
+    result = run_breakfast("--help")
+
+    assert result.exit_code == 0
+    assert definition in " ".join(result.stdout.split())
 
 
 # ---------------------------------------------------------------------------

@@ -55,6 +55,7 @@ from .config import (
 )
 from .constants import (
     BREAKFAST_ITEMS,
+    DEFAULT_FETCH_STATE,
     HEADER_STYLE_CHOICES,
     PROGRESS_HEARTBEAT_SECONDS,
 )
@@ -939,8 +940,12 @@ def _approval_details_for(pr_details, workers):
     type=click.Choice(["open", "closed", "merged", "all"], case_sensitive=False),
     default=None,
     help=(
-        "Which PR states to fetch from GitHub. 'open' fetches only open PRs"
-        " (default). Use 'closed', 'merged', or 'all' to include other states."
+        "Which PRs to fetch, by state.\n\n"
+        "\b\n"
+        "open    still open (default)\n"
+        "closed  closed without being merged\n"
+        "merged  merged\n"
+        "all     every state, open included"
     ),
 )
 @click.option(
@@ -1451,7 +1456,9 @@ def breakfast(
     )
     workers = workers if workers is not None else cfg.get("workers", 64)
     fetch_state = (
-        fetch_state if fetch_state is not None else cfg.get("fetch-state", "open")
+        fetch_state
+        if fetch_state is not None
+        else cfg.get("fetch-state", DEFAULT_FETCH_STATE)
     )
     include_archived = include_archived or cfg.get("include-archived", False)
     if status_style not in {"emoji", "ascii"}:
@@ -1646,6 +1653,9 @@ def breakfast(
     # not answer for each other. The default keeps the historical key.
     if include_archived:
         org_cache_key += "|include-archived"
+    # Each state discovers different PRs, so no state may answer for another
+    # (#382). Open is keyed too: a cache from before this held any state's PRs.
+    org_cache_key += f"|fetch-state-{fetch_state}"
 
     # --- Layer 1: full cache (skip on --refresh/--refresh-prs unless offline) ---
     pr_details = None

@@ -1,8 +1,8 @@
 # Design Documents
 
-Technical design documents for planned or in-progress features.
+Technical design documents for human contributors.
 
-Each document captures the problem, proposed solution, and implementation approach for a feature before development begins. Once a feature is implemented, the design doc remains as a historical record of the decision-making process.
+Each document starts life as the problem, proposed solution, and implementation approach for a feature, written before development begins. Design docs are living: once the feature is implemented, its doc is rewritten to describe how the feature works now, and updated in the same PR as any later change to it. The historical reasons for hard-to-reverse choices live in [architecture decision records](../adr/README.md), which are never rewritten.
 
 ## Documents
 

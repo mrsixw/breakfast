@@ -91,8 +91,10 @@ Two exceptions, both because the test layer may not change `src/`:
 ### What end-to-end buys that the other layers cannot
 
 - Real process exit codes, not `Result.exit_code`.
-- Genuinely separate stdout and stderr, so the project's stream discipline is
-  actually testable.
+- The real file descriptors for stdout and stderr, including what never passes
+  through `CliRunner`: the preamble's output, a handler bound to the real
+  stderr before the run, and the traceback of an uncaught exception, which
+  `CliRunner` turns into `result.exception`.
 - The **shiv zipapp itself** — packaging, the `utils/preamble.py` Python-version
   guard, the console entry point.
 - Real files on disk: the cache, and `--init-config` output.
@@ -275,7 +277,10 @@ the test belongs in `tests/test_cli.py`.
 Worth a scenario:
 
 - A new or changed **exit code**, or a new user-facing error path.
-- Anything about **stdout versus stderr** — `CliRunner` merges them.
+- Anything about **stdout versus stderr** that bypasses `click.echo`.
+  `CliRunner` keeps the two streams apart, so `result.stdout` and
+  `result.stderr` prove ordinary routing in the unit layer, but it sees only
+  what is written through `sys.stdout` and `sys.stderr` during the call.
 - A new **subcommand**, or a change to how the artifact is packaged or invoked.
 - Anything touching **disk** — cache layers, config generation, state files.
 - **Ordering** properties, such as a guard firing before any network call.

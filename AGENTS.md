@@ -69,7 +69,7 @@ path unless `core.symlinks=true` and Developer Mode are both enabled.
 - Run `make test` before committing. Run `make bats` when changing a shell script, and `make e2e` when changing CLI behaviour, packaging, or the cache.
 - **Add an end-to-end scenario when the change is one only the real binary can prove.** Ask what a unit test structurally cannot see. Add one for:
   - a new or changed **exit code**, or a new user-facing error path;
-  - anything about **stdout versus stderr** — `CliRunner` merges them, so only the e2e layer can prove the split;
+  - anything about **stdout versus stderr** that bypasses `click.echo` — `CliRunner` keeps the two streams apart, so unit tests prove ordinary routing, but it sees only what is written through `sys.stdout` and `sys.stderr` during the call. Output from the shiv preamble, a handler bound to the real stderr before the run, or the traceback of an uncaught exception (which `CliRunner` turns into `result.exception`) needs the real binary;
   - a new **subcommand**, or a change to how the built artifact is packaged or invoked;
   - anything writing to or reading from **disk** — cache layers, config generation, state files;
   - **ordering** properties, e.g. that a guard fires before any network call;
